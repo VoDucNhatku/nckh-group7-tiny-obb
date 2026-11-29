@@ -33,6 +33,7 @@ _local/
 # --- C11 / C11x experiment code (C11 code still lives on the team Drive; push it here via a PR) ---
 !/scripts/c11/
 !/scripts/c11x/
+!/scripts/q1_obs_erf/
 
 # --- experiments & manuscript (shared from day one) ---
 !/experiments/
