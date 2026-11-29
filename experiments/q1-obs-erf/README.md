@@ -37,3 +37,16 @@ Full independent audit: `experiments/q1-obs-erf/s1_results/CODEX_S1_AUDIT.md`.
 1. **Severe head divergence**: Every modified loss arm beat `baseline` on `nms` (`+0.118 / +0.115 / +0.049 pp AP`), yet **crashed on `e2e`** (`-1.302 / -2.154 / -0.890 pp AP`, `-1.033 / -0.954 / -1.213 pp AP_vt`).
 2. **No observed separation between `erf_obs` and 1-line `floor` on `nms`**: `erf_obs - floor = +0.000033 AP` (`+0.0033 pp`), while `floor` leads on `AP_vt` (`+0.021 pp`) and `AP75` (`+0.307 pp`).
 3. **Next gated diagnostic (zero training)**: `scripts/q1_obs_erf/s1_o2o_replay_diag.py` replays the 5 saved checkpoints on the exact same `o2o` prediction pool under (1) original `e2e`, (2) rotated NMS on `o2o`, and (3) IoU-oracle reranking on `o2o`, with pre-locked Go/Kill gates (`±0.0001` parity; `≥80%` gap closure & `≤0.002` residual for ranking/duplicate vs `≥0.010` residual killing calibration-only).
+
+
+## Stage-2 Update (`S1_O2O_REPLAY_DIAG.json` + `CODEX_S1_STAGE2_VERDICT.md`)
+- **Zero-Training `o2o` Replay Result (`parity = 0.0000000 AP` on all 5 checkpoints)**:
+  - Pre-locked gate verdict: **`KILL_CALIBRATION_ONLY_INVESTIGATE_LOCALIZATION`**.
+  - `o2o_rot_nms` closed only **4.23%** of the `erf_obs - baseline` gap (`0.13252 -> 0.13289`), even though `mean_kept_fraction_after_nms` dropped to `79.92%` (`erf_obs`) / `84.29%` (`floor`) vs `92.49%` (`baseline`).
+  - `o2o_oracle` (keeping boxes & classes fixed) left a paired residual of **`1.068 pp AP`** (`erf_obs 0.20440` vs `baseline 0.21508`; `AP_vt 0.08206` vs `0.10569`), while `floor` dropped to `0.19042` and `angle3` to `0.20235`.
+- **Critical Mathematical Bug Caught by Codex CPU Probe (`CODEX_S1_STAGE2_VERDICT.md:L15`)**:
+  - For an **exact match `p == g` (`4x4 px`, stride 8)**, `erf_obs_similarity` returns `0.52381` with `d(1-sim)/d(w,h) = -0.13190` (even at 64-point quadrature): **exact GT is NOT a stationary point — the asymmetric smoothed-GT / sharp-pred objective actively pushes tiny boxes to expand away from GT**.
+- **Codex Stage-2 Verdict**: **`C: DUAL_DIAGNOSTIC_FIRST_THEN_LOCK`**
+  - **Pause `erf_obs` as primary Q1 thesis** (keep as control; do NOT spend CU on 24-epoch training).
+  - **Next Step E1 (Zero-training)**: Extract raw `one2one` outputs BEFORE `head.postprocess()` top-k/cap (using evaluator GT/ignore directly), measure distinct-GT recall@0.50/0.75 + compare `ProbIoU-oracle` vs `exact-IoU-oracle` on the exact same pool (`GO` for narrow metric-target thesis only if `exact - ProbIoU >= +2 pp AP`, `>= +1 pp AP_vt`, positive scene-bootstrap CI).
+  - **Next Step E2 (Only if E1 confirms geometry degradation outside selection)**: 3 × 4-epoch paired runs (`baseline`, `floor`, `erf_obs`) with `lr0=0.0002, warmup_bias_lr=0.0` (removing the `warmup_bias_lr=0.1` restart shock).
