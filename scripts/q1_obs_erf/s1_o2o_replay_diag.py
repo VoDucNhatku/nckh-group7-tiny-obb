@@ -105,25 +105,76 @@ def polys_to_iou_vs_gt(pred_polys: np.ndarray, pred_cls: np.ndarray, gt_polys: n
     return max_iou
 
 
-def apply_rotated_nms_per_class(polys: np.ndarray, cls: np.ndarray, conf: np.ndarray, xywhr: np.ndarray, iou_thr: float = 0.7):
-    """Apply Ultralytics exact rotated NMS (class-wise) on an o2o prediction pool."""
-    from ultralytics.utils.nms import nms_rotated
+def _index_fourth(fourth, idx):
+    if fourth is None:
+        return None
+    if isinstance(fourth, np.ndarray) and len(fourth) > 0:
+        return fourth[idx]
+    return fourth
 
-    if len(conf) == 0:
-        return polys, cls, conf, xywhr
+
+def apply_rotated_nms_per_class(polys: np.ndarray, cls: np.ndarray, conf: np.ndarray, fourth, iou_thr: float = 0.7):
+    """Apply exact Shapely rotated-polygon NMS (class-wise, descending conf) on an o2o prediction pool."""
+    from shapely.geometry import Polygon
+
+    n = len(conf)
+    if n == 0:
+        return polys, cls, conf, fourth
+
     keep_all = []
     for c in np.unique(cls):
         idx = np.where(cls == c)[0]
-        b = torch.as_tensor(xywhr[idx], dtype=torch.float32)
-        s = torch.as_tensor(conf[idx], dtype=torch.float32)
-        keep_local = nms_rotated(b, s, threshold=iou_thr).cpu().numpy()
-        keep_all.append(idx[keep_local])
+        order = idx[np.argsort(-conf[idx])]
+        kept_geoms = []
+        for i in order:
+            poly = Polygon(np.asarray(polys[i], dtype=np.float64).reshape(4, 2))
+            if not poly.is_valid:
+                poly = poly.buffer(0)
+            area = poly.area
+            if area <= 0:
+                continue
+            b1 = poly.bounds
+            suppressed = False
+            for gpoly, garea, b2 in kept_geoms:
+                if b1[2] <= b2[0] or b2[2] <= b1[0] or b1[3] <= b2[1] or b2[3] <= b1[1]:
+                    continue
+                inter = poly.intersection(gpoly).area
+                if inter > 0 and (inter / max(area + garea - inter, 1e-12)) > iou_thr:
+                    suppressed = True
+                    break
+            if not suppressed:
+                keep_all.append(i)
+                kept_geoms.append((poly, area, b1))
+
     if not keep_all:
-        return polys[:0], cls[:0], conf[:0], xywhr[:0]
-    keep = np.concatenate(keep_all)
-    order = np.argsort(-conf[keep])
-    keep = keep[order]
-    return polys[keep], cls[keep], conf[keep], xywhr[keep]
+        empty_idx = np.zeros((0,), dtype=np.int64)
+        return polys[empty_idx], cls[empty_idx], conf[empty_idx], _index_fourth(fourth, empty_idx)
+    keep = np.asarray(keep_all, dtype=np.int64)
+    keep = keep[np.argsort(-conf[keep])]
+    return polys[keep], cls[keep], conf[keep], _index_fourth(fourth, keep)
+
+
+def load_dota_gt_polys(label_path: Path, class_to_id: dict):
+    """Parse exact 8-coord DOTA ground-truth polygons & class ids from val_labels/<stem>.txt."""
+    polys, clss = [], []
+    if not label_path.exists():
+        return np.zeros((0, 8), dtype=np.float64), np.zeros((0,), dtype=np.int64)
+    for line in label_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        parts = line.strip().split()
+        if len(parts) < 9:
+            continue
+        cname = parts[8]
+        if cname not in class_to_id:
+            continue
+        try:
+            coords = [float(x) for x in parts[:8]]
+        except ValueError:
+            continue
+        polys.append(coords)
+        clss.append(class_to_id[cname])
+    if not polys:
+        return np.zeros((0, 8), dtype=np.float64), np.zeros((0,), dtype=np.int64)
+    return np.asarray(polys, dtype=np.float64), np.asarray(clss, dtype=np.int64)
 
 
 def eval_preds_dict(preds: dict, infos: list, ek, cb, backend: str = "auto") -> dict:
@@ -151,7 +202,7 @@ def extract_o2o_pool(weights: Path, paths: list, cp, ek, device=0, batch=8) -> d
     return preds
 
 
-def run_checkpoint_replay(name: str, weights: Path, infos: list, paths: list, cp, ek, cb, iou_thr: float = 0.7) -> dict:
+def run_checkpoint_replay(name: str, weights: Path, infos: list, paths: list, val_labels_dir: Path, cp, ek, cb, iou_thr: float = 0.7) -> dict:
     t0 = time.time()
     preds_orig = extract_o2o_pool(weights, paths, cp, ek)
     t_pred = time.time() - t0
@@ -162,25 +213,22 @@ def run_checkpoint_replay(name: str, weights: Path, infos: list, paths: list, cp
     # Condition 2: rotated NMS on exact same o2o pool
     preds_nms = {}
     kept_ratios = []
-    for stem, (polys, cls, conf, xywhr) in preds_orig.items():
-        p2, c2, s2, x2 = apply_rotated_nms_per_class(polys, cls, conf, xywhr, iou_thr=iou_thr)
-        preds_nms[stem] = (p2, c2, s2, x2)
+    for stem, (polys, cls, conf, fourth) in preds_orig.items():
+        p2, c2, s2, f2 = apply_rotated_nms_per_class(polys, cls, conf, fourth, iou_thr=iou_thr)
+        preds_nms[stem] = (p2, c2, s2, f2)
         if len(conf) > 0:
             kept_ratios.append(len(s2) / len(conf))
     m_nms = eval_preds_dict(preds_nms, infos, ek, cb)
 
     # Condition 3: IoU-oracle reranking on exact same o2o pool (boxes & classes untouched)
-    info_by_stem = {i["stem"]: i for i in infos}
+    class_to_id = {c: i for i, c in enumerate(ek.CLASSES)}
     preds_oracle = {}
-    for stem, (polys, cls, conf, xywhr) in preds_orig.items():
-        gt = info_by_stem[stem]
-        gt_polys = np.asarray(gt.get("polys", gt.get("bboxes", [])), dtype=np.float64)
-        gt_cls = np.asarray(gt.get("labels", gt.get("classes", [])), dtype=np.int64)
+    for stem, (polys, cls, conf, fourth) in preds_orig.items():
+        gt_polys, gt_cls = load_dota_gt_polys(val_labels_dir / f"{stem}.txt", class_to_id)
         oracle_scores = polys_to_iou_vs_gt(polys, cls, gt_polys, gt_cls)
-        # Preserve tiny tie-breaker from original confidence so zero-IoU boxes keep deterministic order
         reranked = oracle_scores + 1e-6 * conf.astype(np.float32)
         order = np.argsort(-reranked)
-        preds_oracle[stem] = (polys[order], cls[order], reranked[order], xywhr[order])
+        preds_oracle[stem] = (polys[order], cls[order], reranked[order], _index_fourth(fourth, order))
     m_oracle = eval_preds_dict(preds_oracle, infos, ek, cb)
 
     return {
@@ -297,7 +345,7 @@ def main():
         if not w.exists():
             raise FileNotFoundError(f"Missing checkpoint for {name}: {w}")
         print(f"\n>>> Replaying {name}: {w}", flush=True)
-        replay[name] = run_checkpoint_replay(name, w, infos, paths, cp, ek, cb, iou_thr=a.iou_thr)
+        replay[name] = run_checkpoint_replay(name, w, infos, paths, Path(a.val_labels), cp, ek, cb, iou_thr=a.iou_thr)
         print(json.dumps({k: replay[name][k] for k in ("orig_e2e", "o2o_rot_nms", "o2o_oracle", "mean_kept_fraction_after_nms")}), flush=True)
 
     recorded = json.loads(Path(a.recorded_json).read_text()) if Path(a.recorded_json).exists() else None
