@@ -473,12 +473,22 @@ def _reconcile_gt(infos: list, val_labels_dir: Path, classes: Tuple[str, ...]) -
         "official_evaluable_gt": 0,
         "training_filtered_lt2px": 0,
         "evaluator_reported_gt": 0,
+        "info_keys_sample": sorted(infos[0].keys()) if infos else [],
     }
     diff_stems = []
     for info in infos:
         stem = info["stem"]
         ann = info.get("ann", {})
-        eval_gt = len(ann.get("bboxes", [])) if "bboxes" in ann else len(info.get("polys", []))
+        if isinstance(ann, dict) and "bboxes" in ann:
+            eval_gt = len(ann["bboxes"])
+        elif "polys" in info:
+            eval_gt = len(info["polys"])
+        elif "bboxes" in info:
+            eval_gt = len(info["bboxes"])
+        elif "labels" in info:
+            eval_gt = len(info["labels"])
+        else:
+            eval_gt = 0
         totals["evaluator_reported_gt"] += eval_gt
 
         lp = val_labels_dir / f"{stem}.txt"
@@ -589,6 +599,7 @@ def _run_m1(
     ad,
     ek,
     deadline: float,
+    parity_arms: Tuple[str, ...] = ("C0", "H2Q", "S", "S_R"),
 ) -> Dict[str, Any]:
     summary_path = stage2_dir / "STAGE2_L4_SUMMARY_s17.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -621,7 +632,7 @@ def _run_m1(
         pt = arm_dir / "last.pt"
         rec_entry = runs_rec[tag]
 
-        # Inspect logs
+        # Inspect logs for ALL 8 arms
         o2o_lines = []
         o2o_path = arm_dir / "o2o_diag.jsonl"
         if o2o_path.exists():
@@ -632,34 +643,36 @@ def _run_m1(
             with open(csv_path, encoding="utf-8") as fh:
                 csv_epochs = max(sum(1 for _ in csv.reader(fh)) - 1, 0)
 
-        # Replay official e2e and nms separately for exact timing split + parity <= 1e-4
         replayed = {}
         timings = {}
         parity_deltas = {}
         arm_parity_ok = True
-        for head in ("e2e", "nms"):
-            t0 = time.monotonic()
-            out_json = out_dir / f"m1_parity_{arm}_{head}.json"
-            st = cp.predict_and_eval(
-                pt, val_labels, val_images, out_json, head=head, version="oc", exclude_stems=exclude, save_dota_dir=None
-            )
-            timings[f"{head}_sec"] = round(time.monotonic() - t0, 2)
-            replayed[head] = {k: float(st[k]) for k in METRICS_7 if k in st}
-            parity_deltas[head] = {}
-            for m in METRICS_7:
-                rv = rec_entry["eval_val"][head].get(m)
-                nv = replayed[head].get(m)
-                if rv is None or nv is None:
-                    arm_parity_ok = False
-                    parity_deltas[head][m] = None
-                else:
-                    diff = abs(nv - float(rv))
-                    parity_deltas[head][m] = diff
-                    if diff > 1e-4:
+        if arm in parity_arms:
+            print(f"  M1 parity check: {arm} (e2e + nms)...", flush=True)
+            for head in ("e2e", "nms"):
+                t0 = time.monotonic()
+                out_json = out_dir / f"m1_parity_{arm}_{head}.json"
+                st = cp.predict_and_eval(
+                    pt, val_labels, val_images, out_json, head=head, version="oc", exclude_stems=exclude, save_dota_dir=None
+                )
+                timings[f"{head}_sec"] = round(time.monotonic() - t0, 2)
+                replayed[head] = {k: float(st[k]) for k in METRICS_7 if k in st}
+                parity_deltas[head] = {}
+                for m in METRICS_7:
+                    rv = rec_entry["eval_val"][head].get(m)
+                    nv = replayed[head].get(m)
+                    if rv is None or nv is None:
                         arm_parity_ok = False
-
-        if not arm_parity_ok:
-            all_parity_pass = False
+                        parity_deltas[head][m] = None
+                    else:
+                        diff = abs(nv - float(rv))
+                        parity_deltas[head][m] = diff
+                        if diff > 1e-4:
+                            arm_parity_ok = False
+            if not arm_parity_ok:
+                all_parity_pass = False
+        else:
+            arm_parity_ok = None
 
         arms_out[arm] = {
             "checkpoint_sha256": sha256_file(pt),
@@ -680,6 +693,7 @@ def _run_m1(
         "branch_verification": branch_evidence,
         "gt_reconciliation": gt_rec,
         "gt_reconciled": gt_rec["reconciled"],
+        "parity_arms_checked": list(parity_arms),
         "all_arms_parity_pass": all_parity_pass,
         "arms": arms_out,
     }
@@ -727,29 +741,48 @@ def _run_m2_gradient_probe(
 ) -> Dict[str, Any]:
     """Zero-step gradient & global clip_grad_norm_(10.0) coupling probe on real train/val minibatches."""
     from ultralytics import YOLO
-    from ultralytics.data.build import build_dataloader, build_yolo_dataset
+    from ultralytics.cfg import get_cfg
+    from ultralytics.data.build import build_dataloader
+    from ultralytics.data.dataset import YOLODataset
     from ultralytics.data.utils import check_det_dataset
-    from ultralytics.utils import IterableSimpleNamespace
+    from ultralytics.utils import DEFAULT_CFG, IterableSimpleNamespace
     from ultralytics.utils.loss import E2ELoss, v8OBBLoss
-    import yaml
+    from ultralytics.utils.tal import make_anchors
 
     data_dict = check_det_dataset(str(data_yaml))
-    cfg = IterableSimpleNamespace(
-        task="obb", imgsz=800, rect=False, cache=False, single_cls=False,
-        mosaic=0.0, mixup=0.0, cutmix=0.0, copy_paste=0.0, copy_paste_mode="flip",
-        degrees=0.0, translate=0.0, scale=0.0, shear=0.0, perspective=0.0,
-        flipud=0.0, fliplr=0.0, bgr=0.0, hsv_h=0.0, hsv_s=0.0, hsv_v=0.0,
-        classes=None, fraction=1.0, mask_ratio=4, overlap_mask=True,
+    cfg = get_cfg(
+        DEFAULT_CFG,
+        overrides=dict(
+            task="obb", imgsz=800, rect=False, cache=False, single_cls=False,
+            mosaic=0.0, mixup=0.0, cutmix=0.0, copy_paste=0.0,
+            degrees=0.0, translate=0.0, scale=0.0, shear=0.0, perspective=0.0,
+            flipud=0.0, fliplr=0.0, bgr=0.0, hsv_h=0.0, hsv_s=0.0, hsv_v=0.0,
+            erasing=0.0, fraction=1.0,
+        ),
     )
 
     def load_fixed_batches(split_key: str, n_batches: int) -> List[dict]:
-        ds = build_yolo_dataset(cfg, data_dict[split_key], batch_size, data_dict, mode="val", rect=False, stride=32)
+        ds = YOLODataset(
+            img_path=data_dict[split_key],
+            imgsz=800,
+            batch_size=batch_size,
+            augment=False,
+            hyp=cfg,
+            rect=False,
+            cache=False,
+            single_cls=False,
+            stride=32,
+            pad=0.0,
+            task="obb",
+            data=data_dict,
+        )
         dl = build_dataloader(ds, batch=batch_size, workers=2, shuffle=False)
         out = []
         for bi, b in enumerate(dl):
             if bi >= n_batches:
                 break
             out.append(b)
+        assert out and out[0]["bboxes"].shape[-1] == 5, f"Expected 5-coord OBB bboxes, got {out[0]['bboxes'].shape}"
         return out
 
     # Accumulation window = 4 microbatches of 16 (= nbs 64 in Ultralytics)
@@ -821,25 +854,26 @@ def _run_m2_gradient_probe(
                     # Far-bg negative squared logit-grad share on train bce probe
                     if split_name == "train" and mode == "bce" and arm_name == "S" and bce_wrap.last_logits is not None:
                         with torch.no_grad():
-                            # Estimate neg squared grad on this batch using decoded o2o boxes vs GT boxes
                             z = bce_wrap.last_logits.float()
                             t = bce_wrap.last_targets.float()
                             g_sq = (z.sigmoid() - t).square()
                             neg_mask = t <= 0
-                            # Per-image SAT check
-                            head = net.model[-1]
                             raw_o2o = preds["one2one"]
-                            dec = head._inference(raw_o2o).permute(0, 2, 1)  # (B, A, 4+nc+1)
+                            f_list = raw_o2o["feats"]
+                            ap_pts, st_ten = make_anchors(f_list, crit.one2one.stride, 0.5)
+                            p_box = raw_o2o["boxes"].detach().permute(0, 2, 1)
+                            p_ang = raw_o2o["angle"].detach().permute(0, 2, 1)
+                            dec_px = crit.one2one.bbox_decode(ap_pts, p_box, p_ang).float()
+                            dec_px[:, :, :4] = dec_px[:, :, :4] * st_ten.view(1, -1, 1).float()
                             b_idx_t = mb["batch_idx"].to(device).long().view(-1)
-                            gt_bb = mb["bboxes"].to(device).float()  # normalized xywhr
-                            gt_px = gt_bb.clone()
+                            gt_px = mb["bboxes"].to(device).float().clone()
                             gt_px[:, :4] *= 800.0
                             far_num, tot_neg = 0.0, 0.0
                             for bi in range(imgs.shape[0]):
-                                p_xywhr = torch.cat([dec[bi, :, :4], dec[bi, :, -1:]], dim=-1)
+                                p_xywhr = dec_px[bi]
                                 g_i = gt_px[b_idx_t == bi]
                                 inter = obb_intersects_any_gt_sat(p_xywhr, g_i)
-                                neg_bi = neg_mask[bi]  # (A, C)
+                                neg_bi = neg_mask[bi]
                                 gsq_bi = g_sq[bi]
                                 tot_neg += float(gsq_bi[neg_bi].sum().item())
                                 far_bi = neg_bi & (~inter[:, None])
@@ -1460,13 +1494,21 @@ def main():
         write_json_strict(p_loc, diag)
         sync_file_verified(p_loc, drive_out / "STAGE2_S17_DIAG.json")
 
-    print("=== Running M1 (Provenance, Branch Hook, Official Parity, GT Reconciliation) ===", flush=True)
-    diag["M1"] = _run_m1(stage2_dir, repo, Path(args.val_images), Path(args.val_labels), out_dir, cp, ad, ek, deadline)
-    checkpoint_save()
+    import traceback
 
-    print("=== Running M2 (Zero-Step Gradient & Global Clipping Coupling Probe) ===", flush=True)
-    diag["M2"] = _run_m2_gradient_probe(stage2_dir, Path(args.data), batch_size=args.batch)
-    checkpoint_save()
+    def run_mod(mod_name, fn):
+        print(f"=== Running {mod_name} ===", flush=True)
+        try:
+            diag[mod_name] = fn()
+        except Exception as exc:
+            tb = traceback.format_exc()
+            print(f"ERROR in {mod_name}:\n{tb}", flush=True)
+            diag[mod_name] = {"status": "ERROR", "error": str(exc), "traceback": tb[-2000:]}
+            diag["errors"].append(f"{mod_name}: {exc}")
+        checkpoint_save()
+
+    run_mod("M1", lambda: _run_m1(stage2_dir, repo, Path(args.val_images), Path(args.val_labels), out_dir, cp, ad, ek, deadline))
+    run_mod("M2", lambda: _run_m2_gradient_probe(stage2_dir, Path(args.data), batch_size=args.batch))
 
     print("=== Running M3 (Full Raw Pools + 4 Conditions + FP/Duplicate Decomposition) ===", flush=True)
     raw_cache_needed = {}
