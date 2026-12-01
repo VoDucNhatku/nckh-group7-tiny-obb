@@ -435,12 +435,14 @@ def install_optimizer_step_accA(trainer, clip_mode: str, step_stats: dict):
         n_shared = math.sqrt(n_bb**2 + n_nk**2 + n_o2m**2)
         n_tot = math.sqrt(n_shared**2 + n_o2o**2)
 
-        step_stats["grad_bb_sum"] += n_bb
-        step_stats["grad_nk_sum"] += n_nk
-        step_stats["grad_o2m_sum"] += n_o2m
-        step_stats["grad_o2o_sum"] += n_o2o
-        step_stats["grad_bb_max"] = max(step_stats["grad_bb_max"], n_bb)
-        step_stats["grad_o2o_max"] = max(step_stats["grad_o2o_max"], n_o2o)
+        if math.isfinite(n_tot):
+            step_stats["finite_grad_steps"] += 1
+            step_stats["grad_bb_sum"] += n_bb
+            step_stats["grad_nk_sum"] += n_nk
+            step_stats["grad_o2m_sum"] += n_o2m
+            step_stats["grad_o2o_sum"] += n_o2o
+            step_stats["grad_bb_max"] = max(step_stats["grad_bb_max"], n_bb)
+            step_stats["grad_o2o_max"] = max(step_stats["grad_o2o_max"], n_o2o)
 
         if clip_mode == "keep10":
             cst = decouple_clip_grad_norm_keep10_(trainer.model, b_shared=10.0, b_o2o=10.0 / math.sqrt(2.0))
@@ -755,7 +757,7 @@ def main():
     diag_state = {"batches": 0, "pos_count": 0, "quality_mass": 0.0, "far_neg_frac_sum": 0.0}
     quad_stats: Dict[str, int] = {}
     step_stats = {
-        "attempted_steps": 0, "successful_steps": 0, "amp_skipped_steps": 0, "steps_clipped": 0,
+        "attempted_steps": 0, "successful_steps": 0, "amp_skipped_steps": 0, "steps_clipped": 0, "finite_grad_steps": 0,
         "clip_coef_sum": 0.0, "clip_coef_min": 1.0,
         "clip_sh_sum": 0.0, "clip_sh_min": 1.0,
         "clip_o2o_sum": 0.0, "clip_o2o_min": 1.0,
@@ -786,6 +788,7 @@ def main():
         assert int(trainer.batch_size) == 16, f"Batch drift at epoch {ep}: {trainer.batch_size}"
         nb = max(diag_state["batches"], 1)
         ns = max(step_stats["attempted_steps"], 1)
+        nf = max(step_stats["finite_grad_steps"], 1)
         rec = {
             "epoch": ep,
             "mean_o2o_pos": round(diag_state["pos_count"] / nb, 3),
@@ -796,10 +799,10 @@ def main():
             "frac_steps_clipped": round(step_stats["steps_clipped"] / ns, 4),
             "clip_sh_mean": round(step_stats["clip_sh_sum"] / ns, 4),
             "clip_o2o_mean": round(step_stats["clip_o2o_sum"] / ns, 4),
-            "grad_bb_mean": round(step_stats["grad_bb_sum"] / ns, 4),
-            "grad_nk_mean": round(step_stats["grad_nk_sum"] / ns, 4),
-            "grad_o2m_mean": round(step_stats["grad_o2m_sum"] / ns, 4),
-            "grad_o2o_mean": round(step_stats["grad_o2o_sum"] / ns, 4),
+            "grad_bb_mean": round(step_stats["grad_bb_sum"] / nf, 4),
+            "grad_nk_mean": round(step_stats["grad_nk_sum"] / nf, 4),
+            "grad_o2m_mean": round(step_stats["grad_o2m_sum"] / nf, 4),
+            "grad_o2o_mean": round(step_stats["grad_o2o_sum"] / nf, 4),
             "quad_buckets": dict(sorted(quad_stats.items())),
         }
         with open(diag_log, "a", encoding="utf-8") as fh:
