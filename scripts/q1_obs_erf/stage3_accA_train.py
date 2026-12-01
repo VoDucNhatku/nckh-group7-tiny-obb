@@ -516,7 +516,7 @@ def smoke_cuda(args):
     from ultralytics.data.build import build_dataloader
     from ultralytics.data.dataset import YOLODataset
     from ultralytics.data.utils import check_det_dataset
-    from ultralytics.utils import DEFAULT_CFG, IterableSimpleNamespace
+    from ultralytics.utils import DEFAULT_CFG
     from ultralytics.utils.loss import E2ELoss, v8OBBLoss
     import c11x_assign as ca
 
@@ -537,7 +537,7 @@ def smoke_cuda(args):
         seed_everything_before_init(17)
         yolo = YOLO("yolo26n-obb.yaml").load("yolo26n.pt")
         net = yolo.model.cuda().train()
-        net.args = IterableSimpleNamespace(box=7.5, cls=0.5, dfl=1.5, pose=12.0, kobj=1.0)
+        net.args = cfg
 
         diag_state = {"batches": 0, "pos_count": 0, "quality_mass": 0.0, "far_neg_frac_sum": 0.0}
         quad_stats: Dict[str, int] = {}
