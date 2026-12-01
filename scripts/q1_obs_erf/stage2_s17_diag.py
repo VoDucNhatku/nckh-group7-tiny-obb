@@ -522,34 +522,50 @@ def _reconcile_gt(infos: list, val_labels_dir: Path, classes: Tuple[str, ...]) -
 
 def _verify_runtime_branch(weights: Path, sample_img: Path, cp) -> Dict[str, Any]:
     """Runtime hook on OBB26.forward & _inference to prove which branch head='e2e' vs 'nms' decodes."""
+    import inspect
     from ultralytics import YOLO
 
-    out = {}
+    out: Dict[str, Any] = {
+        "c11_pipeline_predict_src_head_lines": [
+            ln.strip()
+            for ln in inspect.getsource(cp.predict_and_eval).splitlines()
+            if any(k in ln for k in ("head", "nms", "end2end", "predict("))
+        ][:20]
+    }
     for head_name, nms_arg in (("e2e", False), ("nms", None)):
         # Fresh unfused load per head to prevent fusion stripping a branch
         yolo = YOLO(str(weights))
         head_mod = yolo.model.model[-1]
-        events: Dict[str, Any] = {"end2end_at_forward": None, "inference_keys_matched": None, "output_shape": None}
+        events: Dict[str, Any] = {
+            "nms_arg": nms_arg,
+            "end2end_at_forward": None,
+            "inference_keys_matched": None,
+            "infer_input_keys": None,
+            "raw_dict_keys": None,
+            "output_shape": None,
+        }
         orig_infer = head_mod._inference
 
         def spy_infer(x_dict, _orig=orig_infer, _ev=events):
+            _ev["infer_input_id"] = id(x_dict)
+            if isinstance(x_dict, dict):
+                _ev["infer_input_keys"] = sorted(x_dict.keys())
             res = _orig(x_dict)
             _ev["infer_tensor_shape"] = list(res.shape)
-            _ev["infer_mean"] = float(res.detach().float().mean().item())
             return res
 
         def fwd_hook(mod, inp, output, _ev=events):
             _ev["end2end_at_forward"] = bool(getattr(mod, "end2end", False))
-            if isinstance(output, tuple) and len(output) == 2 and isinstance(output[1], dict):
+            if isinstance(output, tuple) and len(output) == 2:
+                _ev["output_shape"] = list(output[0].shape) if hasattr(output[0], "shape") else None
                 raw_d = output[1]
-                _ev["raw_dict_keys"] = sorted(raw_d.keys())
-                for k in ("one2one", "one2many"):
-                    if k in raw_d:
-                        t_k = orig_infer(raw_d[k])
-                        m_k = float(t_k.detach().float().mean().item())
-                        if _ev.get("infer_mean") is not None and abs(m_k - _ev["infer_mean"]) < 1e-5:
+                if isinstance(raw_d, dict):
+                    _ev["raw_dict_keys"] = sorted(raw_d.keys())
+                    for k in ("one2one", "one2many"):
+                        if k in raw_d and id(raw_d[k]) == _ev.get("infer_input_id"):
                             _ev["inference_keys_matched"] = k
-                _ev["output_shape"] = list(output[0].shape)
+                    if _ev["inference_keys_matched"] is None and id(raw_d) == _ev.get("infer_input_id"):
+                        _ev["inference_keys_matched"] = "single_branch_dict"
 
         head_mod._inference = spy_infer
         h_handle = head_mod.register_forward_hook(fwd_hook)
@@ -558,6 +574,7 @@ def _verify_runtime_branch(weights: Path, sample_img: Path, cp) -> Dict[str, Any
         finally:
             h_handle.remove()
             head_mod._inference = orig_infer
+        events.pop("infer_input_id", None)
         out[head_name] = events
     return out
 
