@@ -391,10 +391,11 @@ def patch_accA_arm(spec: Dict[str, Any], diag_state: dict, quad_stats: dict):
                     b_idx = batch["batch_idx"].to(self.device).long().view(-1)
                     gt_bb = batch["bboxes"].to(self.device).float()
                     gt_px = gt_bb.clone()
-                    gt_px[:, 0] *= imgsz[1]
-                    gt_px[:, 1] *= imgsz[0]
-                    gt_px[:, 2] *= imgsz[1]
-                    gt_px[:, 3] *= imgsz[0]
+                    if gt_px.numel() > 0:
+                        gt_px[:, 0] *= imgsz[1]
+                        gt_px[:, 1] *= imgsz[0]
+                        gt_px[:, 2] *= imgsz[1]
+                        gt_px[:, 3] *= imgsz[0]
 
                     far_masks = []
                     for bi in range(b_sz):
@@ -505,6 +506,10 @@ def eval_val_official_split_timing(weights: Path, val_images: Path, val_labels: 
 
 def smoke_cuda(args):
     """15-second real CUDA + Ultralytics E2ELoss smoke test before launching multi-hour batches."""
+    repo = Path(args.repo)
+    sys.path.insert(0, str(repo / "scripts/c11"))
+    sys.path.insert(0, str(repo / "scripts/c11x"))
+
     import ultralytics
     from ultralytics import YOLO
     from ultralytics.cfg import get_cfg
@@ -517,9 +522,6 @@ def smoke_cuda(args):
 
     assert ultralytics.__version__ == "8.4.174", f"Expected ultralytics==8.4.174, got {ultralytics.__version__}"
     assert torch.cuda.is_available(), "CUDA GPU required for --smoke-cuda"
-    repo = Path(args.repo)
-    sys.path.insert(0, str(repo / "scripts/c11"))
-    sys.path.insert(0, str(repo / "scripts/c11x"))
 
     data_dict = check_det_dataset(str(args.data))
     cfg = get_cfg(DEFAULT_CFG, overrides=dict(task="obb", imgsz=800, rect=False, cache=False, mosaic=0.0))
@@ -559,6 +561,7 @@ def smoke_cuda(args):
         finally:
             restore()
             ca.remove_patch()
+            torch.cuda.empty_cache()
         print(f"SMOKE_CUDA PASS [{arm}]: loss={float(loss.sum().item()):.4f}, diag={diag_state}, buckets={len(quad_stats)}", flush=True)
 
 
