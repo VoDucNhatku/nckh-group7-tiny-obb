@@ -1411,7 +1411,57 @@ def self_test():
     assert cleaned["bad"] is None and cleaned["inf"] is None
     json.dumps(cleaned, allow_nan=False)
 
-    print("STAGE2_S17_DIAG SELF-TEST PASSED: routing(none/BLOCKED/head_clip/stratified_neg), scene_boot, block_nms, strict_json")
+    # 5. GT poly8 extractor tolerates (3, 5) xywhr info['bboxes'] without ValueError
+    b_p8, l_p8 = _extract_poly8_gt(
+        {"stem": "__nonexistent_stem__", "bboxes": np.zeros((3, 5), dtype=np.float32), "labels": np.zeros((3,), dtype=np.int64)},
+        Path("."),
+        {"vehicle": 0},
+    )
+    assert b_p8.shape == (0, 8) and l_p8.shape == (0,)
+
+    print("STAGE2_S17_DIAG SELF-TEST PASSED: routing(none/BLOCKED/head_clip/stratified_neg), scene_boot, block_nms, strict_json, gt_poly8")
+
+
+def _extract_poly8_gt(info: dict, val_labels_dir: Path, class_to_id: dict) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (N, 8) pixel polygon GT boxes and (N,) class ids; handles (N,5) xywhr info['bboxes'] cleanly."""
+    def _as_poly8(arr_like):
+        arr = np.asarray(arr_like, dtype=np.float32)
+        if arr.size == 0:
+            return np.zeros((0, 8), dtype=np.float32)
+        if arr.ndim >= 2 and arr.shape[-2:] == (4, 2):
+            return arr.reshape(-1, 8)
+        if arr.ndim == 2 and arr.shape[1] == 8:
+            return arr
+        return None
+
+    if "ann" in info and isinstance(info["ann"], dict) and "bboxes" in info["ann"]:
+        p8 = _as_poly8(info["ann"]["bboxes"])
+        if p8 is not None:
+            return p8, np.asarray(info["ann"]["labels"], dtype=np.int64).reshape(-1)
+    if "polys" in info and "labels" in info:
+        p8 = _as_poly8(info["polys"])
+        if p8 is not None:
+            return p8, np.asarray(info["labels"], dtype=np.int64).reshape(-1)
+    if "bboxes" in info and "labels" in info:
+        p8 = _as_poly8(info["bboxes"])
+        if p8 is not None:
+            return p8, np.asarray(info["labels"], dtype=np.int64).reshape(-1)
+
+    polys_l, labels_l = [], []
+    lp = val_labels_dir / f"{info['stem']}.txt"
+    if lp.exists():
+        for line in lp.read_text(encoding="utf-8", errors="ignore").splitlines():
+            pts = line.strip().split()
+            if len(pts) < 9:
+                continue
+            diff = int(pts[9]) if len(pts) >= 10 else 0
+            if diff >= 2 or pts[8] not in class_to_id:
+                continue
+            polys_l.append([float(x) for x in pts[:8]])
+            labels_l.append(class_to_id[pts[8]])
+    b = np.asarray(polys_l, dtype=np.float32).reshape(-1, 8) if polys_l else np.zeros((0, 8), dtype=np.float32)
+    l = np.asarray(labels_l, dtype=np.int64).reshape(-1) if labels_l else np.zeros((0,), dtype=np.int64)
+    return b, l
 
 
 def main():
@@ -1505,33 +1555,7 @@ def main():
     stems = [i["stem"] for i in infos]
     paths = [str(Path(args.val_images) / f"{s}.png") for s in stems]
     class_to_id = {c: idx for idx, c in enumerate(ek.CLASSES)}
-    gt_by_stem = {}
-    for info in infos:
-        if "ann" in info and "bboxes" in info["ann"]:
-            b = np.asarray(info["ann"]["bboxes"], dtype=np.float32).reshape(-1, 8)
-            l = np.asarray(info["ann"]["labels"], dtype=np.int64).reshape(-1)
-        elif "polys" in info and "labels" in info:
-            b = np.asarray(info["polys"], dtype=np.float32).reshape(-1, 8)
-            l = np.asarray(info["labels"], dtype=np.int64).reshape(-1)
-        elif "bboxes" in info and "labels" in info:
-            b = np.asarray(info["bboxes"], dtype=np.float32).reshape(-1, 8)
-            l = np.asarray(info["labels"], dtype=np.int64).reshape(-1)
-        else:
-            polys_l, labels_l = [], []
-            lp = Path(args.val_labels) / f"{info['stem']}.txt"
-            if lp.exists():
-                for line in lp.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    pts = line.strip().split()
-                    if len(pts) < 9:
-                        continue
-                    diff = int(pts[9]) if len(pts) >= 10 else 0
-                    if diff >= 2 or pts[8] not in class_to_id:
-                        continue
-                    polys_l.append([float(x) for x in pts[:8]])
-                    labels_l.append(class_to_id[pts[8]])
-            b = np.asarray(polys_l, dtype=np.float32).reshape(-1, 8) if polys_l else np.zeros((0, 8), dtype=np.float32)
-            l = np.asarray(labels_l, dtype=np.int64).reshape(-1) if labels_l else np.zeros((0,), dtype=np.int64)
-        gt_by_stem[info["stem"]] = (b, l)
+    gt_by_stem = {info["stem"]: _extract_poly8_gt(info, Path(args.val_labels), class_to_id) for info in infos}
 
     def checkpoint_save():
         diag["budget"]["elapsed_sec"] = round(time.monotonic() - t_start, 2)
