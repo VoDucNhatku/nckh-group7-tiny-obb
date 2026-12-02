@@ -462,6 +462,31 @@ def route_stage3_intervention(diag: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _load_gt_safe(ek, val_labels: Path, val_images: Path, exclude: set) -> list:
+    """Call aitodr_evalkit.load_gt(label_dir, 'oc', exclude_stems=exclude) and assert GTs loaded."""
+    def _count_gt(items):
+        tot = 0
+        for it in items:
+            ann = it.get("ann", {})
+            if isinstance(ann, dict) and "bboxes" in ann:
+                tot += len(ann["bboxes"])
+            elif "polys" in it:
+                tot += len(it["polys"])
+            elif "bboxes" in it:
+                tot += len(it["bboxes"])
+        return tot
+
+    infos = ek.load_gt(val_labels, "oc", exclude_stems=exclude)
+    if _count_gt(infos) == 0:
+        alt = ek.load_gt(val_images, "oc", exclude_stems=exclude)
+        if _count_gt(alt) > 0:
+            infos = alt
+    assert _count_gt(infos) > 0, (
+        f"ek.load_gt loaded 0 GTs! n_infos={len(infos)}, sample_keys={sorted(infos[0].keys()) if infos else []}"
+    )
+    return infos
+
+
 def _reconcile_gt(infos: list, val_labels_dir: Path, classes: Tuple[str, ...]) -> Dict[str, Any]:
     class_set = set(classes)
     totals = {
@@ -607,7 +632,7 @@ def _run_m1(
 
     xv = ad.xview_stems()
     exclude = xv["trainval"] | xv["test"]
-    infos = ek.load_gt(val_labels, val_images, exclude_stems=exclude)
+    infos = _load_gt_safe(ek, val_labels, val_images, exclude)
     gt_rec = _reconcile_gt(infos, val_labels, tuple(ek.CLASSES))
 
     # Runtime branch verification on C0
@@ -745,7 +770,7 @@ def _run_m2_gradient_probe(
     from ultralytics.data.build import build_dataloader
     from ultralytics.data.dataset import YOLODataset
     from ultralytics.data.utils import check_det_dataset
-    from ultralytics.utils import DEFAULT_CFG, IterableSimpleNamespace
+    from ultralytics.utils import DEFAULT_CFG
     from ultralytics.utils.loss import E2ELoss, v8OBBLoss
     from ultralytics.utils.tal import make_anchors
 
@@ -753,7 +778,7 @@ def _run_m2_gradient_probe(
     cfg = get_cfg(
         DEFAULT_CFG,
         overrides=dict(
-            task="obb", imgsz=800, rect=False, cache=False, single_cls=False,
+            task="obb", imgsz=800, epochs=24, rect=False, cache=False, single_cls=False,
             mosaic=0.0, mixup=0.0, cutmix=0.0, copy_paste=0.0,
             degrees=0.0, translate=0.0, scale=0.0, shear=0.0, perspective=0.0,
             flipud=0.0, fliplr=0.0, bgr=0.0, hsv_h=0.0, hsv_s=0.0, hsv_v=0.0,
@@ -799,7 +824,7 @@ def _run_m2_gradient_probe(
         nonlocal any_nonfinite
         yolo = YOLO(str(pt_path))
         net = yolo.model.to(device)
-        net.args = IterableSimpleNamespace(box=7.5, cls=0.5, dfl=1.5, pose=12.0, kobj=1.0)
+        net.args = cfg
         groups = split_yolo26_param_groups(net)
         shared_p = groups["backbone"] + groups["neck"] + groups["o2m"]
         o2o_p = groups["o2o_cls"] + groups["o2o_box"] + groups["o2o_angle"]
@@ -817,6 +842,8 @@ def _run_m2_gradient_probe(
             with torch.amp.autocast("cuda", enabled=True):
                 preds = net(imgs)
                 crit_det = E2ELoss(net, loss_fn=v8OBBLoss)
+                for _ in range(23):
+                    crit_det.update()
                 # Compute ONLY one2one loss
                 loss_o2o, _ = crit_det.one2one(preds["one2one"], b0)
             loss_o2o.sum().backward()
@@ -840,6 +867,9 @@ def _run_m2_gradient_probe(
                 net.zero_grad(set_to_none=True)
 
                 crit = E2ELoss(net, loss_fn=v8OBBLoss)
+                for _ in range(23):
+                    crit.update()
+                assert abs(float(crit.o2o) - 0.9) < 1e-6, f"Expected Epoch-24 o2o=0.9, got {crit.o2o}"
                 bce_wrap = _make_o2o_bce_wrapper(crit.one2one.bce, mode=mode)
                 crit.one2one.bce = bce_wrap
 
@@ -985,6 +1015,8 @@ def _run_m2_gradient_probe(
     detach_all_pass = bool(detach_checks) and all(d["pass"] for d in detach_checks)
     return {
         "status": "PASS" if (detach_all_pass and not any_nonfinite) else "FAIL",
+        "o2m_weight": 0.1,
+        "o2o_weight": 0.9,
         "detach_checks": detach_checks,
         "detach_all_pass": detach_all_pass,
         "any_nonfinite_grad": any_nonfinite,
@@ -1010,44 +1042,53 @@ def _decode_full_raw_arm(weights: Path, paths: List[str], stems: List[str], devi
     n_anchors_seen = None
     io_sec, fwd_sec, dec_sec = 0.0, 0.0, 0.0
 
-    with torch.no_grad():
-        for i0 in range(0, len(paths), batch):
-            t_io = time.monotonic()
-            b_paths = paths[i0 : i0 + batch]
-            b_stems = stems[i0 : i0 + batch]
-            imgs = []
-            for fp in b_paths:
-                im = cv2.imread(fp)
-                if im.shape[0] != 800 or im.shape[1] != 800:
-                    im = cv2.resize(im, (800, 800))
-                imgs.append(cv2.cvtColor(im, cv2.COLOR_BGR2RGB))
-            x = torch.from_numpy(np.stack(imgs)).permute(0, 3, 1, 2).to(device=device, dtype=torch.float32) / 255.0
-            io_sec += time.monotonic() - t_io
+    orig_infer = head._inference
 
-            torch.cuda.synchronize()
-            t_f = time.monotonic()
-            out = net(x)
-            torch.cuda.synchronize()
-            fwd_sec += time.monotonic() - t_f
+    def _non_mutating_infer(x_dict):
+        return orig_infer(dict(x_dict) if isinstance(x_dict, dict) else x_dict)
 
-            t_d = time.monotonic()
-            raw_dict = out[1] if isinstance(out, tuple) else out
-            y_o2o = head._inference(raw_dict["one2one"]).permute(0, 2, 1)  # (B, A, 4+nc+1)
-            y_o2m = head._inference(raw_dict["one2many"]).permute(0, 2, 1)
-            if n_anchors_seen is None:
-                n_anchors_seen = int(y_o2o.shape[1])
-                assert n_anchors_seen == int(y_o2m.shape[1]), "o2o/o2m anchor count mismatch"
+    head._inference = _non_mutating_infer
+    try:
+        with torch.no_grad():
+            for i0 in range(0, len(paths), batch):
+                t_io = time.monotonic()
+                b_paths = paths[i0 : i0 + batch]
+                b_stems = stems[i0 : i0 + batch]
+                imgs = []
+                for fp in b_paths:
+                    im = cv2.imread(fp)
+                    if im.shape[0] != 800 or im.shape[1] != 800:
+                        im = cv2.resize(im, (800, 800))
+                    imgs.append(cv2.cvtColor(im, cv2.COLOR_BGR2RGB))
+                x = torch.from_numpy(np.stack(imgs)).permute(0, 3, 1, 2).to(device=device, dtype=torch.float32) / 255.0
+                io_sec += time.monotonic() - t_io
 
-            o2o_b = torch.cat([y_o2o[:, :, :4], y_o2o[:, :, 4 + nc : 5 + nc]], dim=-1).cpu().numpy().astype(np.float32)
-            o2o_s = y_o2o[:, :, 4 : 4 + nc].cpu().numpy().astype(np.float16)
-            o2m_b = torch.cat([y_o2m[:, :, :4], y_o2m[:, :, 4 + nc : 5 + nc]], dim=-1).cpu().numpy().astype(np.float32)
-            o2m_s = y_o2m[:, :, 4 : 4 + nc].cpu().numpy().astype(np.float16)
-            for bi, stem in enumerate(b_stems):
-                o2o_boxes[stem] = o2o_b[bi]
-                o2o_scores[stem] = o2o_s[bi]
-                o2m_boxes[stem] = o2m_b[bi]
-                o2m_scores[stem] = o2m_s[bi]
-            dec_sec += time.monotonic() - t_d
+                torch.cuda.synchronize()
+                t_f = time.monotonic()
+                out = net(x)
+                torch.cuda.synchronize()
+                fwd_sec += time.monotonic() - t_f
+
+                t_d = time.monotonic()
+                raw_dict = out[1] if isinstance(out, tuple) else out
+                y_o2o = head._inference(raw_dict["one2one"]).permute(0, 2, 1)  # (B, A, 4+nc+1)
+                y_o2m = head._inference(raw_dict["one2many"]).permute(0, 2, 1)
+                if n_anchors_seen is None:
+                    n_anchors_seen = int(y_o2o.shape[1])
+                    assert n_anchors_seen == int(y_o2m.shape[1]), "o2o/o2m anchor count mismatch"
+
+                o2o_b = torch.cat([y_o2o[:, :, :4], y_o2o[:, :, 4 + nc : 5 + nc]], dim=-1).cpu().numpy().astype(np.float32)
+                o2o_s = y_o2o[:, :, 4 : 4 + nc].cpu().numpy().astype(np.float16)
+                o2m_b = torch.cat([y_o2m[:, :, :4], y_o2m[:, :, 4 + nc : 5 + nc]], dim=-1).cpu().numpy().astype(np.float32)
+                o2m_s = y_o2m[:, :, 4 : 4 + nc].cpu().numpy().astype(np.float16)
+                for bi, stem in enumerate(b_stems):
+                    o2o_boxes[stem] = o2o_b[bi]
+                    o2o_scores[stem] = o2o_s[bi]
+                    o2m_boxes[stem] = o2m_b[bi]
+                    o2m_scores[stem] = o2m_s[bi]
+                dec_sec += time.monotonic() - t_d
+    finally:
+        head._inference = orig_infer
 
     return {
         "n_anchors": n_anchors_seen,
@@ -1382,6 +1423,8 @@ def main():
     ap.add_argument("--stage2-dir", default="/content/drive/MyDrive/NCKH/repo/NCKH/experiments/q1_stage2_l4")
     ap.add_argument("--out", default="/content/q1_stage2_s17_diag")
     ap.add_argument("--drive-out", default="/content/drive/MyDrive/NCKH/repo/NCKH/experiments/q1_stage2_s17_diag")
+    ap.add_argument("--out-name", default="STAGE2_S17_DIAG.json")
+    ap.add_argument("--skip-m1-parity", action="store_true")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--bootstrap", type=int, default=2000)
     ap.add_argument("--wall-seconds", type=int, default=3000)
@@ -1458,7 +1501,7 @@ def main():
 
     xv = ad.xview_stems()
     exclude = xv["trainval"] | xv["test"]
-    infos = ek.load_gt(Path(args.val_labels), Path(args.val_images), exclude_stems=exclude)
+    infos = _load_gt_safe(ek, Path(args.val_labels), Path(args.val_images), exclude)
     stems = [i["stem"] for i in infos]
     paths = [str(Path(args.val_images) / f"{s}.png") for s in stems]
     class_to_id = {c: idx for idx, c in enumerate(ek.CLASSES)}
@@ -1469,6 +1512,9 @@ def main():
             l = np.asarray(info["ann"]["labels"], dtype=np.int64).reshape(-1)
         elif "polys" in info and "labels" in info:
             b = np.asarray(info["polys"], dtype=np.float32).reshape(-1, 8)
+            l = np.asarray(info["labels"], dtype=np.int64).reshape(-1)
+        elif "bboxes" in info and "labels" in info:
+            b = np.asarray(info["bboxes"], dtype=np.float32).reshape(-1, 8)
             l = np.asarray(info["labels"], dtype=np.int64).reshape(-1)
         else:
             polys_l, labels_l = [], []
@@ -1490,9 +1536,9 @@ def main():
     def checkpoint_save():
         diag["budget"]["elapsed_sec"] = round(time.monotonic() - t_start, 2)
         diag["budget"]["estimated_cu"] = round((diag["budget"]["elapsed_sec"] / 3600.0) * args.cu_per_hour, 3)
-        p_loc = out_dir / "STAGE2_S17_DIAG.json"
+        p_loc = out_dir / args.out_name
         write_json_strict(p_loc, diag)
-        sync_file_verified(p_loc, drive_out / "STAGE2_S17_DIAG.json")
+        sync_file_verified(p_loc, drive_out / args.out_name)
 
     import traceback
 
@@ -1507,122 +1553,130 @@ def main():
             diag["errors"].append(f"{mod_name}: {exc}")
         checkpoint_save()
 
-    run_mod("M1", lambda: _run_m1(stage2_dir, repo, Path(args.val_images), Path(args.val_labels), out_dir, cp, ad, ek, deadline))
+    parity_arms = () if args.skip_m1_parity else ("C0", "H2Q", "S", "S_R")
+    run_mod("M1", lambda: _run_m1(stage2_dir, repo, Path(args.val_images), Path(args.val_labels), out_dir, cp, ad, ek, deadline, parity_arms=parity_arms))
     run_mod("M2", lambda: _run_m2_gradient_probe(stage2_dir, Path(args.data), batch_size=args.batch))
 
     print("=== Running M3 (Full Raw Pools + 4 Conditions + FP/Duplicate Decomposition) ===", flush=True)
     raw_cache_needed = {}
     m3_arms = {}
     caches_o2o_raw = {}
-    for arm in ARMS:
-        if time.monotonic() > deadline:
-            diag["M3"] = {"status": "TIMEOUT", "arms": m3_arms}
-            checkpoint_save()
-            break
-        pt = stage2_dir / f"{arm}_s17_ep24" / "last.pt"
-        raw = _decode_full_raw_arm(pt, paths, stems, batch=8)
-        if arm in ("C0", "H2Q", "S", "S_R", "S_G"):
-            raw_cache_needed[arm] = raw
-        conds = {}
-        for mode_name, b_map, s_map, use_nms in (
-            ("o2o_raw", raw["o2o_boxes"], raw["o2o_scores"], False),
-            ("o2o_nms", raw["o2o_boxes"], raw["o2o_scores"], True),
-            ("o2m_raw", raw["o2m_boxes"], raw["o2m_scores"], False),
-            ("o2m_nms", raw["o2m_boxes"], raw["o2m_scores"], True),
-        ):
-            preds, decomp = _pool_to_preds_and_decompose(b_map, s_map, infos, gt_by_stem, apply_nms=use_nms)
-            metrics, ev_cache = _eval_preds_official(preds, infos, ek, cb)
-            if mode_name == "o2o_raw":
-                caches_o2o_raw[arm] = ev_cache
-            conds[mode_name] = {"metrics": metrics, "decomp": decomp}
-        m3_arms[arm] = {"n_anchors": raw["n_anchors"], "forward_timings": raw["timings"], "conditions": conds}
-        print(
-            f"  M3 {arm}: o2o_raw={conds['o2o_raw']['metrics']['AP']*100:.2f}%, "
-            f"o2o_nms={conds['o2o_nms']['metrics']['AP']*100:.2f}%, "
-            f"o2m_nms={conds['o2m_nms']['metrics']['AP']*100:.2f}%, "
-            f"dup@0.05={conds['o2o_raw']['decomp']['dup_per_gt_005']:.3f}",
-            flush=True,
-        )
+    try:
+        m3_timed_out = False
+        for arm in ARMS:
+            if time.monotonic() > deadline:
+                diag["M3"] = {"status": "TIMEOUT", "arms": m3_arms}
+                m3_timed_out = True
+                break
+            pt = stage2_dir / f"{arm}_s17_ep24" / "last.pt"
+            raw = _decode_full_raw_arm(pt, paths, stems, batch=8)
+            if arm in ("C0", "H2Q", "S", "S_R", "S_G"):
+                raw_cache_needed[arm] = raw
+            conds = {}
+            for mode_name, b_map, s_map, use_nms in (
+                ("o2o_raw", raw["o2o_boxes"], raw["o2o_scores"], False),
+                ("o2o_nms", raw["o2o_boxes"], raw["o2o_scores"], True),
+                ("o2m_raw", raw["o2m_boxes"], raw["o2m_scores"], False),
+                ("o2m_nms", raw["o2m_boxes"], raw["o2m_scores"], True),
+            ):
+                preds, decomp = _pool_to_preds_and_decompose(b_map, s_map, infos, gt_by_stem, apply_nms=use_nms)
+                metrics, ev_cache = _eval_preds_official(preds, infos, ek, cb)
+                if mode_name == "o2o_raw":
+                    caches_o2o_raw[arm] = ev_cache
+                conds[mode_name] = {"metrics": metrics, "decomp": decomp}
+            m3_arms[arm] = {"n_anchors": raw["n_anchors"], "forward_timings": raw["timings"], "conditions": conds}
+            print(
+                f"  M3 {arm}: o2o_raw={conds['o2o_raw']['metrics']['AP']*100:.2f}%, "
+                f"o2o_nms={conds['o2o_nms']['metrics']['AP']*100:.2f}%, "
+                f"o2m_nms={conds['o2m_nms']['metrics']['AP']*100:.2f}%, "
+                f"dup@0.05={conds['o2o_raw']['decomp']['dup_per_gt_005']:.3f}",
+                flush=True,
+            )
 
-    # Case-2 GT-oracle rescue probes on S_R (drop_dup) and S (drop_far_bg)
-    if "S" in raw_cache_needed and "S_R" in raw_cache_needed and diag["M3"].get("status") != "TIMEOUT":
-        p_sr_nodup, _ = _pool_to_preds_and_decompose(
-            raw_cache_needed["S_R"]["o2o_boxes"], raw_cache_needed["S_R"]["o2o_scores"],
-            infos, gt_by_stem, apply_nms=False, oracle_mode="drop_dup",
-        )
-        m_sr_nodup, c_sr_nodup = _eval_preds_official(p_sr_nodup, infos, ek, cb)
-        b_dup = _bootstrap_cache_diff(caches_o2o_raw["S_R"], c_sr_nodup, infos, cb, ad, metric="AP", n_boot=args.bootstrap)
+        if not m3_timed_out and "S" in raw_cache_needed and "S_R" in raw_cache_needed:
+            p_sr_nodup, _ = _pool_to_preds_and_decompose(
+                raw_cache_needed["S_R"]["o2o_boxes"], raw_cache_needed["S_R"]["o2o_scores"],
+                infos, gt_by_stem, apply_nms=False, oracle_mode="drop_dup",
+            )
+            m_sr_nodup, c_sr_nodup = _eval_preds_official(p_sr_nodup, infos, ek, cb)
+            b_dup = _bootstrap_cache_diff(caches_o2o_raw["S_R"], c_sr_nodup, infos, cb, ad, metric="AP", n_boot=args.bootstrap)
 
-        p_s_nofar, _ = _pool_to_preds_and_decompose(
-            raw_cache_needed["S"]["o2o_boxes"], raw_cache_needed["S"]["o2o_scores"],
-            infos, gt_by_stem, apply_nms=False, oracle_mode="drop_far_bg",
-        )
-        m_s_nofar, c_s_nofar = _eval_preds_official(p_s_nofar, infos, ek, cb)
-        b_far = _bootstrap_cache_diff(caches_o2o_raw["S"], c_s_nofar, infos, cb, ad, metric="AP_vt", n_boot=args.bootstrap)
+            p_s_nofar, _ = _pool_to_preds_and_decompose(
+                raw_cache_needed["S"]["o2o_boxes"], raw_cache_needed["S"]["o2o_scores"],
+                infos, gt_by_stem, apply_nms=False, oracle_mode="drop_far_bg",
+            )
+            m_s_nofar, c_s_nofar = _eval_preds_official(p_s_nofar, infos, ek, cb)
+            b_far = _bootstrap_cache_diff(caches_o2o_raw["S"], c_s_nofar, infos, cb, ad, metric="AP_vt", n_boot=args.bootstrap)
 
-        ap_s = m3_arms["S"]["conditions"]["o2o_raw"]["metrics"]["AP"]
-        ap_sr = m3_arms["S_R"]["conditions"]["o2o_raw"]["metrics"]["AP"]
-        deficit = max(ap_s - ap_sr, 1e-9)
-        closure = (m_sr_nodup["AP"] - ap_sr) / deficit if ap_s > ap_sr else 0.0
-        d05_s = m3_arms["S"]["conditions"]["o2o_raw"]["decomp"]["dup_per_gt_005"]
-        d05_sr = m3_arms["S_R"]["conditions"]["o2o_raw"]["decomp"]["dup_per_gt_005"]
-        d25_s = m3_arms["S"]["conditions"]["o2o_raw"]["decomp"]["dup_per_gt_025"]
-        d25_sr = m3_arms["S_R"]["conditions"]["o2o_raw"]["decomp"]["dup_per_gt_025"]
-        case2_metrics = {
-            "sr_minus_s_o2o_raw_ap_pp": (ap_sr - ap_s) * 100.0,
-            "dup_per_gt_rel_inc_005": (d05_sr - d05_s) / max(d05_s, 1e-9),
-            "dup_per_gt_abs_inc_005": d05_sr - d05_s,
-            "dup_per_gt_rel_inc_025": (d25_sr - d25_s) / max(d25_s, 1e-9),
-            "dup_per_gt_abs_inc_025": d25_sr - d25_s,
-            "dup_oracle_sr_ap": m_sr_nodup["AP"],
-            "dup_oracle_deficit_closure_frac": closure,
-            "dup_oracle_boot": b_dup,
-            "dup_oracle_ci_positive": bool(b_dup.get("ci_lo") is not None and b_dup["ci_lo"] > 0),
-            "farbg_oracle_s_ap_vt": m_s_nofar["AP_vt"],
-            "farbg_oracle_ap_vt_gain_pp": (m_s_nofar["AP_vt"] - m3_arms["S"]["conditions"]["o2o_raw"]["metrics"]["AP_vt"]) * 100.0,
-            "farbg_oracle_boot": b_far,
-            "farbg_oracle_ci_positive": bool(b_far.get("ci_lo") is not None and b_far["ci_lo"] > 0),
-        }
-        diag["M3"] = {"status": "PASS", "arms": m3_arms, "case2_metrics": case2_metrics}
-    checkpoint_save()
-
-    print("=== Running M4 (Bidirectional Anchor-Aligned Score-Swap + Paired Scene Bootstrap) ===", flush=True)
-    swaps = []
-    for a_rec, a_don in (("S", "S_R"), ("S_R", "S"), ("S", "S_G"), ("S_G", "S"), ("C0", "H2Q"), ("H2Q", "C0"), ("S", "S")):
-        if a_rec not in raw_cache_needed or a_don not in raw_cache_needed:
-            continue
-        assert raw_cache_needed[a_rec]["n_anchors"] == raw_cache_needed[a_don]["n_anchors"]
-        preds_sw, _ = _pool_to_preds_and_decompose(
-            raw_cache_needed[a_rec]["o2o_boxes"], raw_cache_needed[a_don]["o2o_scores"],
-            infos, gt_by_stem, apply_nms=False,
-        )
-        m_sw, c_sw = _eval_preds_official(preds_sw, infos, ek, cb)
-        boot_ap = _bootstrap_cache_diff(caches_o2o_raw[a_rec], c_sw, infos, cb, ad, metric="AP", n_boot=args.bootstrap)
-        boot_vt = _bootstrap_cache_diff(caches_o2o_raw[a_rec], c_sw, infos, cb, ad, metric="AP_vt", n_boot=args.bootstrap)
-        swaps.append(
-            {
-                "receiver": a_rec,
-                "donor": a_don,
-                "branch": "o2o",
-                "own_AP": m3_arms[a_rec]["conditions"]["o2o_raw"]["metrics"]["AP"],
-                "swapped_AP": m_sw["AP"],
-                "delta_AP_pp": (m_sw["AP"] - m3_arms[a_rec]["conditions"]["o2o_raw"]["metrics"]["AP"]) * 100.0,
-                "swapped_AP_vt": m_sw["AP_vt"],
-                "boot_AP": boot_ap,
-                "boot_AP_vt": boot_vt,
+            ap_s = m3_arms["S"]["conditions"]["o2o_raw"]["metrics"]["AP"]
+            ap_sr = m3_arms["S_R"]["conditions"]["o2o_raw"]["metrics"]["AP"]
+            deficit = max(ap_s - ap_sr, 1e-9)
+            closure = (m_sr_nodup["AP"] - ap_sr) / deficit if ap_s > ap_sr else 0.0
+            d05_s = m3_arms["S"]["conditions"]["o2o_raw"]["decomp"]["dup_per_gt_005"]
+            d05_sr = m3_arms["S_R"]["conditions"]["o2o_raw"]["decomp"]["dup_per_gt_005"]
+            d25_s = m3_arms["S"]["conditions"]["o2o_raw"]["decomp"]["dup_per_gt_025"]
+            d25_sr = m3_arms["S_R"]["conditions"]["o2o_raw"]["decomp"]["dup_per_gt_025"]
+            case2_metrics = {
+                "sr_minus_s_o2o_raw_ap_pp": (ap_sr - ap_s) * 100.0,
+                "dup_per_gt_rel_inc_005": (d05_sr - d05_s) / max(d05_s, 1e-9),
+                "dup_per_gt_abs_inc_005": d05_sr - d05_s,
+                "dup_per_gt_rel_inc_025": (d25_sr - d25_s) / max(d25_s, 1e-9),
+                "dup_per_gt_abs_inc_025": d25_sr - d25_s,
+                "dup_oracle_sr_ap": m_sr_nodup["AP"],
+                "dup_oracle_deficit_closure_frac": closure,
+                "dup_oracle_boot": b_dup,
+                "dup_oracle_ci_positive": bool(b_dup.get("ci_lo") is not None and b_dup["ci_lo"] > 0),
+                "farbg_oracle_s_ap_vt": m_s_nofar["AP_vt"],
+                "farbg_oracle_ap_vt_gain_pp": (m_s_nofar["AP_vt"] - m3_arms["S"]["conditions"]["o2o_raw"]["metrics"]["AP_vt"]) * 100.0,
+                "farbg_oracle_boot": b_far,
+                "farbg_oracle_ci_positive": bool(b_far.get("ci_lo") is not None and b_far["ci_lo"] > 0),
             }
-        )
-    # Verify self-swap identity S <- S == S
-    self_sw = [s for s in swaps if s["receiver"] == "S" and s["donor"] == "S"]
-    self_ok = bool(self_sw) and abs(self_sw[0]["delta_AP_pp"]) < 1e-6
-    diag["M4"] = {"status": "PASS" if self_ok else "FAIL", "self_swap_identity_pass": self_ok, "swaps": swaps}
+            diag["M3"] = {"status": "PASS", "arms": m3_arms, "case2_metrics": case2_metrics}
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(f"ERROR in M3:\n{tb}", flush=True)
+        diag["M3"] = {"status": "ERROR", "error": str(exc), "traceback": tb[-2000:], "arms": m3_arms}
+        diag["errors"].append(f"M3: {exc}")
     checkpoint_save()
 
-    print("=== Running M5 (Geometry Error & Quadrature Convergence Audit) ===", flush=True)
-    if "H2Q" in raw_cache_needed and "S" in raw_cache_needed:
-        diag["M5"] = _run_m5_geometry_quadrature(raw_cache_needed["H2Q"], raw_cache_needed["S"], infos, gt_by_stem)
-    else:
-        diag["M5"] = {"status": "FAIL", "error": "missing H2Q or S raw cache"}
+    def _run_m4():
+        swaps = []
+        for a_rec, a_don in (("S", "S_R"), ("S_R", "S"), ("S", "S_G"), ("S_G", "S"), ("C0", "H2Q"), ("H2Q", "C0"), ("S", "S")):
+            if a_rec not in raw_cache_needed or a_don not in raw_cache_needed:
+                continue
+            assert raw_cache_needed[a_rec]["n_anchors"] == raw_cache_needed[a_don]["n_anchors"]
+            preds_sw, _ = _pool_to_preds_and_decompose(
+                raw_cache_needed[a_rec]["o2o_boxes"], raw_cache_needed[a_don]["o2o_scores"],
+                infos, gt_by_stem, apply_nms=False,
+            )
+            m_sw, c_sw = _eval_preds_official(preds_sw, infos, ek, cb)
+            boot_ap = _bootstrap_cache_diff(caches_o2o_raw[a_rec], c_sw, infos, cb, ad, metric="AP", n_boot=args.bootstrap)
+            boot_vt = _bootstrap_cache_diff(caches_o2o_raw[a_rec], c_sw, infos, cb, ad, metric="AP_vt", n_boot=args.bootstrap)
+            swaps.append(
+                {
+                    "receiver": a_rec,
+                    "donor": a_don,
+                    "branch": "o2o",
+                    "own_AP": m3_arms[a_rec]["conditions"]["o2o_raw"]["metrics"]["AP"],
+                    "swapped_AP": m_sw["AP"],
+                    "delta_AP_pp": (m_sw["AP"] - m3_arms[a_rec]["conditions"]["o2o_raw"]["metrics"]["AP"]) * 100.0,
+                    "swapped_AP_vt": m_sw["AP_vt"],
+                    "boot_AP": boot_ap,
+                    "boot_AP_vt": boot_vt,
+                }
+            )
+        self_sw = [s for s in swaps if s["receiver"] == "S" and s["donor"] == "S"]
+        self_ok = bool(self_sw) and abs(self_sw[0]["delta_AP_pp"]) < 1e-6
+        return {"status": "PASS" if self_ok else "FAIL", "self_swap_identity_pass": self_ok, "swaps": swaps}
+
+    run_mod("M4", _run_m4)
+
+    def _run_m5_wrapped():
+        if "H2Q" in raw_cache_needed and "S" in raw_cache_needed:
+            return _run_m5_geometry_quadrature(raw_cache_needed["H2Q"], raw_cache_needed["S"], infos, gt_by_stem)
+        return {"status": "FAIL", "error": "missing H2Q or S raw cache"}
+
+    run_mod("M5", _run_m5_wrapped)
 
     diag["decision"] = route_stage3_intervention(diag)
     diag["complete"] = all(diag[m].get("status") == "PASS" for m in ("M1", "M2", "M3", "M4", "M5"))

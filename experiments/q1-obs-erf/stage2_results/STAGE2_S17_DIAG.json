@@ -1,0 +1,666 @@
+{
+  "schema_version": "stage2-s17-diag/v1",
+  "status": "INCOMPLETE",
+  "complete": false,
+  "provenance": {
+    "code_sha256": "61f71ad238816e13f94b23b326aeb2ebcc7d11fe44cb955b39133bb12b650e27",
+    "math_lib_sha256": "dd374b0bea873f58e40af686ce21594ca05fb73894a3a9ecd7190c045f86d84e",
+    "summary_sha256": "b85d676dfd459278425887829bc6c78438130a4abd8d80eb2072ce340c80c0c6",
+    "gpu": "Tesla T4",
+    "ultralytics": "8.4.174"
+  },
+  "budget": {
+    "cu_per_hour": 2.0,
+    "cu_rate_source": "cli_assumption",
+    "wall_limit_sec": 3000,
+    "elapsed_sec": 532.02,
+    "estimated_cu": 0.296
+  },
+  "M1": {
+    "status": "FAIL",
+    "c11_hashes": {
+      "c11_pipeline.py": "299746b72566d3fd1f6d01902bfa84ce4f9a0e5ef0168948fb94242e6c15fea4",
+      "aitodr_data.py": "c0329fa8e478a7482fd40ec61622b735ed04c264779829089c2f1ca5c0cb555c",
+      "aitodr_evalkit.py": "f4042cf2f354bbcfe0a2abff7caf6a2834db29de89349fa301027d1932d82651",
+      "c11_bootstrap.py": "c484600266de5e09f7cd9399e042a2302bc0e708136fdf94ad9a61e0cd5c8136"
+    },
+    "branch_verification": {
+      "c11_pipeline_predict_src_head_lines": [
+        "def predict_and_eval(weights, gt_label_dir, image_dir, out_json, head=\"e2e\", version=\"le135\",",
+        "\"\"\"head='e2e' -> nms=False (head one-to-one c\u1ee7a YOLO26); head='nms' -> head one-to-many + NMS.",
+        "nms = False if head == \"e2e\" else None",
+        "if nms is None:",
+        "# utils/nms.py L91, L165-167 (8.4.174): qu\u00e1 time_limit = 2.0 + 0.05*batch gi\u00e2y th\u00ec `break`, c\u00e1c \u1ea3nh",
+        "res = model.predict(paths[k:k + 256], stream=True, verbose=False, device=device, batch=batch,",
+        "nms=nms, **EVAL)",
+        "stats.update(head=head, weights=str(weights), version=version, n_pred=int(sum(len(v[2]) for v in preds.values())),"
+      ],
+      "e2e": {
+        "nms_arg": false,
+        "end2end_at_forward": true,
+        "inference_keys_matched": "one2one",
+        "infer_input_keys": [
+          "angle",
+          "boxes",
+          "feats",
+          "scores"
+        ],
+        "raw_dict_keys": [
+          "one2many",
+          "one2one"
+        ],
+        "output_shape": [
+          1,
+          12000,
+          7
+        ],
+        "infer_tensor_shape": [
+          1,
+          13,
+          13125
+        ]
+      },
+      "nms": {
+        "nms_arg": null,
+        "end2end_at_forward": false,
+        "inference_keys_matched": "single_branch_dict",
+        "infer_input_keys": [
+          "angle",
+          "boxes",
+          "feats",
+          "scores"
+        ],
+        "raw_dict_keys": [
+          "angle",
+          "boxes",
+          "feats",
+          "scores"
+        ],
+        "output_shape": [
+          1,
+          13,
+          13125
+        ],
+        "infer_tensor_shape": [
+          1,
+          13,
+          13125
+        ]
+      }
+    },
+    "gt_reconciliation": {
+      "n_images": 936,
+      "raw_annotations": 12037,
+      "unknown_class": 0,
+      "invalid_geometry": 0,
+      "ignored_annotations": 0,
+      "official_evaluable_gt": 12037,
+      "training_filtered_lt2px": 34,
+      "evaluator_reported_gt": 0,
+      "info_keys_sample": [
+        "bboxes",
+        "labels",
+        "stem"
+      ],
+      "reconciled": false,
+      "n_diff_stems": 936,
+      "diff_stems_sample": [
+        {
+          "stem": "84e0f8bbb",
+          "txt_valid": 2,
+          "eval_gt": 0
+        },
+        {
+          "stem": "907193929",
+          "txt_valid": 9,
+          "eval_gt": 0
+        },
+        {
+          "stem": "2872cdaf7",
+          "txt_valid": 1,
+          "eval_gt": 0
+        },
+        {
+          "stem": "e50465f3d",
+          "txt_valid": 1,
+          "eval_gt": 0
+        },
+        {
+          "stem": "2536d9fd9",
+          "txt_valid": 1,
+          "eval_gt": 0
+        },
+        {
+          "stem": "9999955_00000_d_0000049__0_0",
+          "txt_valid": 44,
+          "eval_gt": 0
+        },
+        {
+          "stem": "a953d385c",
+          "txt_valid": 4,
+          "eval_gt": 0
+        },
+        {
+          "stem": "2405e0bfa",
+          "txt_valid": 1,
+          "eval_gt": 0
+        },
+        {
+          "stem": "9999984_00000_d_0000008__600_0",
+          "txt_valid": 10,
+          "eval_gt": 0
+        },
+        {
+          "stem": "15264",
+          "txt_valid": 8,
+          "eval_gt": 0
+        },
+        {
+          "stem": "2dd0b3ab3",
+          "txt_valid": 1,
+          "eval_gt": 0
+        },
+        {
+          "stem": "8669874ec",
+          "txt_valid": 6,
+          "eval_gt": 0
+        },
+        {
+          "stem": "b5db44b05",
+          "txt_valid": 1,
+          "eval_gt": 0
+        },
+        {
+          "stem": "d67c436ba",
+          "txt_valid": 2,
+          "eval_gt": 0
+        },
+        {
+          "stem": "75382b0bd",
+          "txt_valid": 9,
+          "eval_gt": 0
+        },
+        {
+          "stem": "0000144_04401_d_0000001__0_280",
+          "txt_valid": 5,
+          "eval_gt": 0
+        },
+        {
+          "stem": "9999984_00000_d_0000075__0_0",
+          "txt_valid": 11,
+          "eval_gt": 0
+        },
+        {
+          "stem": "18496",
+          "txt_valid": 6,
+          "eval_gt": 0
+        },
+        {
+          "stem": "6adb27d5b",
+          "txt_valid": 2,
+          "eval_gt": 0
+        },
+        {
+          "stem": "08609",
+          "txt_valid": 1,
+          "eval_gt": 0
+        },
+        {
+          "stem": "9999977_00000_d_0000045__0_0",
+          "txt_valid": 3,
+          "eval_gt": 0
+        },
+        {
+          "stem": "78e4388f8",
+          "txt_valid": 1,
+          "eval_gt": 0
+        },
+        {
+          "stem": "13651",
+          "txt_valid": 35,
+          "eval_gt": 0
+        },
+        {
+          "stem": "c975acc83",
+          "txt_valid": 3,
+          "eval_gt": 0
+        },
+        {
+          "stem": "c274c7d2f",
+          "txt_valid": 1,
+          "eval_gt": 0
+        }
+      ]
+    },
+    "gt_reconciled": false,
+    "parity_arms_checked": [
+      "C0",
+      "H2Q",
+      "S",
+      "S_R"
+    ],
+    "all_arms_parity_pass": false,
+    "arms": {
+      "C0": {
+        "checkpoint_sha256": "12bb6f63a38fae58f2cbdb5de4ce28562cf0589eb6a1b41a8653579a63ce28d1",
+        "has_protocol_json": true,
+        "has_completion_json": true,
+        "csv_epochs": 24,
+        "o2o_diag_epochs": 24,
+        "o2o_diag_first_last": [
+          {
+            "epoch": 1,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 229.438,
+            "mean_o2o_qmass_per_batch": 154.0481,
+            "mean_o2o_pos_grad": 0.074009,
+            "mean_o2o_neg_grad": 0.023237
+          },
+          {
+            "epoch": 24,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 230.258,
+            "mean_o2o_qmass_per_batch": 173.0682,
+            "mean_o2o_pos_grad": 0.043725,
+            "mean_o2o_neg_grad": 0.026564
+          }
+        ],
+        "timings": {
+          "e2e_sec": 53.05,
+          "nms_sec": 49.41
+        },
+        "replayed": {
+          "e2e": {
+            "AP": 0.13891891419572347,
+            "AP50": 0.40247160867182247,
+            "AP75": 0.06229151964278845,
+            "AP_vt": 0.056452644096566196,
+            "AP_t": 0.13370550006412696,
+            "AP_s": 0.2040007160447938,
+            "AP_m": 0.3617663998411291
+          },
+          "nms": {
+            "AP": 0.13833497559760577,
+            "AP50": 0.3961764287575901,
+            "AP75": 0.06159733017085568,
+            "AP_vt": 0.05234339132829191,
+            "AP_t": 0.130671737533716,
+            "AP_s": 0.2024397311401186,
+            "AP_m": 0.39522386824371675
+          }
+        },
+        "parity_abs_diff": {
+          "e2e": {
+            "AP": 2.5330313696947382e-05,
+            "AP50": 4.795945746000063e-05,
+            "AP75": 3.962274207172656e-05,
+            "AP_vt": 4.256710647854156e-08,
+            "AP_t": 0.00011199816526277773,
+            "AP_s": 0.00035186454357200025,
+            "AP_m": 0.0
+          },
+          "nms": {
+            "AP": 1.6601355395967632e-05,
+            "AP50": 5.825778896617617e-05,
+            "AP75": 9.980721305154205e-06,
+            "AP_vt": 0.0,
+            "AP_t": 7.271640997594253e-05,
+            "AP_s": 0.0003133909533365453,
+            "AP_m": 0.0
+          }
+        },
+        "parity_pass_1e4": false
+      },
+      "C1": {
+        "checkpoint_sha256": "df2a78d0a0a494213030e7921dd5fa309aba366ae83c446ade2971f221698c96",
+        "has_protocol_json": true,
+        "has_completion_json": true,
+        "csv_epochs": 24,
+        "o2o_diag_epochs": 24,
+        "o2o_diag_first_last": [
+          {
+            "epoch": 1,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 229.478,
+            "mean_o2o_qmass_per_batch": 154.0367,
+            "mean_o2o_pos_grad": 0.074,
+            "mean_o2o_neg_grad": 0.022893
+          },
+          {
+            "epoch": 24,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 230.161,
+            "mean_o2o_qmass_per_batch": 173.0071,
+            "mean_o2o_pos_grad": 0.044021,
+            "mean_o2o_neg_grad": 0.026642
+          }
+        ],
+        "timings": {},
+        "replayed": {},
+        "parity_abs_diff": {},
+        "parity_pass_1e4": null
+      },
+      "H2Q": {
+        "checkpoint_sha256": "965a77bdc66a0590ab424efccd644b75e263332d342ddae1b5ad6832625ccd09",
+        "has_protocol_json": true,
+        "has_completion_json": true,
+        "csv_epochs": 24,
+        "o2o_diag_epochs": 24,
+        "o2o_diag_first_last": [
+          {
+            "epoch": 1,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 228.818,
+            "mean_o2o_qmass_per_batch": 154.6387,
+            "mean_o2o_pos_grad": 0.075645,
+            "mean_o2o_neg_grad": 0.022379
+          },
+          {
+            "epoch": 24,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 229.763,
+            "mean_o2o_qmass_per_batch": 179.3224,
+            "mean_o2o_pos_grad": 0.045114,
+            "mean_o2o_neg_grad": 0.026739
+          }
+        ],
+        "timings": {
+          "e2e_sec": 52.64,
+          "nms_sec": 48.72
+        },
+        "replayed": {
+          "e2e": {
+            "AP": 0.14301569976562928,
+            "AP50": 0.4128854018988064,
+            "AP75": 0.059805793842960975,
+            "AP_vt": 0.06917125933882667,
+            "AP_t": 0.13715455790910605,
+            "AP_s": 0.20142417112724742,
+            "AP_m": 0.3621441698193913
+          },
+          "nms": {
+            "AP": 0.14308651442763992,
+            "AP50": 0.4179539516670346,
+            "AP75": 0.05673453714024278,
+            "AP_vt": 0.06033948787436047,
+            "AP_t": 0.13541545224204127,
+            "AP_s": 0.20364428192453812,
+            "AP_m": 0.3625267701475733
+          }
+        },
+        "parity_abs_diff": {
+          "e2e": {
+            "AP": 4.498642079336923e-05,
+            "AP50": 6.223351010525846e-05,
+            "AP75": 8.336412248011182e-08,
+            "AP_vt": 3.080313781822497e-12,
+            "AP_t": 0.00010239231811490224,
+            "AP_s": 0.0003632118659936956,
+            "AP_m": 0.0
+          },
+          "nms": {
+            "AP": 4.0147158225589674e-05,
+            "AP50": 1.8407971517808708e-05,
+            "AP75": 4.90290431506904e-05,
+            "AP_vt": 8.433319639844505e-08,
+            "AP_t": 8.623203695093395e-05,
+            "AP_s": 0.00026738752293220536,
+            "AP_m": 0.0
+          }
+        },
+        "parity_pass_1e4": false
+      },
+      "S": {
+        "checkpoint_sha256": "0278da640e1fbbae3fa12e17b1f57c02629230906066478f6a8947c4e4469c0f",
+        "has_protocol_json": true,
+        "has_completion_json": true,
+        "csv_epochs": 24,
+        "o2o_diag_epochs": 24,
+        "o2o_diag_first_last": [
+          {
+            "epoch": 1,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 228.588,
+            "mean_o2o_qmass_per_batch": 131.6825,
+            "mean_o2o_pos_grad": 0.076894,
+            "mean_o2o_neg_grad": 0.022424
+          },
+          {
+            "epoch": 24,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 229.619,
+            "mean_o2o_qmass_per_batch": 160.3533,
+            "mean_o2o_pos_grad": 0.051837,
+            "mean_o2o_neg_grad": 0.028941
+          }
+        ],
+        "timings": {
+          "e2e_sec": 54.2,
+          "nms_sec": 48.18
+        },
+        "replayed": {
+          "e2e": {
+            "AP": 0.13482368320279542,
+            "AP50": 0.38877949738770634,
+            "AP75": 0.0557108697490347,
+            "AP_vt": 0.06185910791150434,
+            "AP_t": 0.13485695054185998,
+            "AP_s": 0.19670942247241463,
+            "AP_m": 0.3165074586355101
+          },
+          "nms": {
+            "AP": 0.13710817864447838,
+            "AP50": 0.39253802847138797,
+            "AP75": 0.06071424446917804,
+            "AP_vt": 0.05991472781153189,
+            "AP_t": 0.13300698870776528,
+            "AP_s": 0.2037435227397878,
+            "AP_m": 0.3493348809800306
+          }
+        },
+        "parity_abs_diff": {
+          "e2e": {
+            "AP": 5.894589296948083e-05,
+            "AP50": 8.338006478847415e-05,
+            "AP75": 6.925784337515062e-05,
+            "AP_vt": 8.172313915866258e-09,
+            "AP_t": 0.00016348201237464943,
+            "AP_s": 0.0005319820840840594,
+            "AP_m": 0.0
+          },
+          "nms": {
+            "AP": 2.7940920125091306e-05,
+            "AP50": 2.9566994544594216e-05,
+            "AP75": 0.0,
+            "AP_vt": 1.7073647495813304e-09,
+            "AP_t": 8.97205298320547e-05,
+            "AP_s": 0.0002727852321890989,
+            "AP_m": 0.0
+          }
+        },
+        "parity_pass_1e4": false
+      },
+      "C1_R": {
+        "checkpoint_sha256": "5bca45cac451a25ba8a879af28e0ec9823189105be82b10368cf53817702754a",
+        "has_protocol_json": true,
+        "has_completion_json": true,
+        "csv_epochs": 24,
+        "o2o_diag_epochs": 24,
+        "o2o_diag_first_last": [
+          {
+            "epoch": 1,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 229.416,
+            "mean_o2o_qmass_per_batch": 154.4106,
+            "mean_o2o_pos_grad": 0.06341,
+            "mean_o2o_neg_grad": 0.008214
+          },
+          {
+            "epoch": 24,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 230.0,
+            "mean_o2o_qmass_per_batch": 177.6365,
+            "mean_o2o_pos_grad": 0.031297,
+            "mean_o2o_neg_grad": 0.009306
+          }
+        ],
+        "timings": {},
+        "replayed": {},
+        "parity_abs_diff": {},
+        "parity_pass_1e4": null
+      },
+      "S_R": {
+        "checkpoint_sha256": "1377f052c44d1807a89ced5b3d10636a7f6cd2f51c7eca67148684dd4c6dd50d",
+        "has_protocol_json": true,
+        "has_completion_json": true,
+        "csv_epochs": 24,
+        "o2o_diag_epochs": 24,
+        "o2o_diag_first_last": [
+          {
+            "epoch": 1,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 228.713,
+            "mean_o2o_qmass_per_batch": 131.6498,
+            "mean_o2o_pos_grad": 0.067649,
+            "mean_o2o_neg_grad": 0.00815
+          },
+          {
+            "epoch": 24,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 229.309,
+            "mean_o2o_qmass_per_batch": 164.9146,
+            "mean_o2o_pos_grad": 0.037228,
+            "mean_o2o_neg_grad": 0.010422
+          }
+        ],
+        "timings": {
+          "e2e_sec": 91.87,
+          "nms_sec": 49.81
+        },
+        "replayed": {
+          "e2e": {
+            "AP": 0.11887887578382292,
+            "AP50": 0.32246327758999016,
+            "AP75": 0.05991360077535308,
+            "AP_vt": 0.06677574242941227,
+            "AP_t": 0.11249832397326157,
+            "AP_s": 0.17163560493129718,
+            "AP_m": 0.32331603266831827
+          },
+          "nms": {
+            "AP": 0.14661573864261535,
+            "AP50": 0.42387247136219425,
+            "AP75": 0.06695444269930839,
+            "AP_vt": 0.06030641487808388,
+            "AP_t": 0.13959543243828265,
+            "AP_s": 0.20288727677991297,
+            "AP_m": 0.3763361392047309
+          }
+        },
+        "parity_abs_diff": {
+          "e2e": {
+            "AP": 4.793963278103275e-05,
+            "AP50": 4.697181447699261e-05,
+            "AP75": 3.793240842768497e-05,
+            "AP_vt": 2.7939499741558294e-09,
+            "AP_t": 0.00010147664493197206,
+            "AP_s": 0.00035478312417716595,
+            "AP_m": 0.0
+          },
+          "nms": {
+            "AP": 5.600916555148494e-05,
+            "AP50": 2.8004620331645302e-05,
+            "AP75": 0.00010122223472430747,
+            "AP_vt": 3.504298518031135e-10,
+            "AP_t": 0.0001129685393536084,
+            "AP_s": 0.00017177056732445295,
+            "AP_m": 0.0
+          }
+        },
+        "parity_pass_1e4": false
+      },
+      "S_V": {
+        "checkpoint_sha256": "335d65ded868fdc5733eb4ae6c7335769f3310f092cdee419dd5e255ccfb8b90",
+        "has_protocol_json": true,
+        "has_completion_json": true,
+        "csv_epochs": 24,
+        "o2o_diag_epochs": 24,
+        "o2o_diag_first_last": [
+          {
+            "epoch": 1,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 228.622,
+            "mean_o2o_qmass_per_batch": 132.3689,
+            "mean_o2o_pos_grad": 0.047709,
+            "mean_o2o_neg_grad": 0.014982
+          },
+          {
+            "epoch": 24,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 229.195,
+            "mean_o2o_qmass_per_batch": 166.1691,
+            "mean_o2o_pos_grad": 0.035144,
+            "mean_o2o_neg_grad": 0.012577
+          }
+        ],
+        "timings": {},
+        "replayed": {},
+        "parity_abs_diff": {},
+        "parity_pass_1e4": null
+      },
+      "S_G": {
+        "checkpoint_sha256": "26729822a6ecde63b5ca0c7fc210bb22c37d7611b8bbb7745ed32016bf1c7798",
+        "has_protocol_json": true,
+        "has_completion_json": true,
+        "csv_epochs": 24,
+        "o2o_diag_epochs": 24,
+        "o2o_diag_first_last": [
+          {
+            "epoch": 1,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 228.596,
+            "mean_o2o_qmass_per_batch": 131.7564,
+            "mean_o2o_pos_grad": 0.073114,
+            "mean_o2o_neg_grad": 0.020329
+          },
+          {
+            "epoch": 24,
+            "batches": 527,
+            "mean_o2o_pos_per_batch": 229.471,
+            "mean_o2o_qmass_per_batch": 160.2616,
+            "mean_o2o_pos_grad": 0.045313,
+            "mean_o2o_neg_grad": 0.025035
+          }
+        ],
+        "timings": {},
+        "replayed": {},
+        "parity_abs_diff": {},
+        "parity_pass_1e4": null
+      }
+    }
+  },
+  "M2": {
+    "status": "ERROR",
+    "error": "\n            'IterableSimpleNamespace' object has no attribute 'angle'. This may be caused by a modified or out of date ultralytics\n            'default.yaml' file.\nPlease update your code with 'pip install -U ultralytics' and if necessary replace\n            /usr/local/lib/python3.13/dist-packages/ultralytics/cfg/default.yaml with the latest version from\n            https://github.com/ultralytics/ultralytics/blob/main/ultralytics/cfg/default.yaml\n            ",
+    "traceback": "Traceback (most recent call last):\n  File \"/content/stage2_s17_diag.py\", line 1502, in run_mod\n    diag[mod_name] = fn()\n                     ~~^^\n  File \"/content/stage2_s17_diag.py\", line 1511, in <lambda>\n    run_mod(\"M2\", lambda: _run_m2_gradient_probe(stage2_dir, Path(args.data), batch_size=args.batch))\n                          ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/content/stage2_s17_diag.py\", line 942, in _run_m2_gradient_probe\n    probe_checkpoint(arm, pt, [\"bce\", \"R\", \"G\", \"VFL_old\", \"VFL_true\"], \"train\", train_batches)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/content/stage2_s17_diag.py\", line 821, in probe_checkpoint\n    loss_o2o, _ = crit_det.one2one(preds[\"one2one\"], b0)\n                  ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.13/dist-packages/ultralytics/utils/loss.py\", line 490, in __call__\n    return self.loss(self.parse_output(preds), batch)\n           ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.13/dist-packages/ultralytics/utils/loss.py\", line 1154, in loss\n    loss[3] *= self.hyp.angle  # angle gain\n               ^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.13/dist-packages/ultralytics/utils/__init__.py\", line 369, in __getattr__\n    raise AttributeError(\n    ...<6 lines>...\n    )\nAttributeError: \n            'IterableSimpleNamespace' object has no attribute 'angle'. This may be caused by a modified or out of date ultralytics\n            'default.yaml' file.\nPlease update your code with 'pip install -U ultralytics' and if necessary replace\n            /usr/local/lib/python3.13/dist-packages/ultralytics/cfg/default.yaml with the latest version from\n            https://github.com/ultralytics/ultralytics/blob/main/ultralytics/cfg/default.yaml\n            \n"
+  },
+  "M3": {
+    "status": "PENDING"
+  },
+  "M4": {
+    "status": "PENDING"
+  },
+  "M5": {
+    "status": "PENDING"
+  },
+  "decision": {
+    "status": "BLOCKED",
+    "intervention": "none",
+    "gate_version": "stage3-routing/v1",
+    "gate_values": {},
+    "reason_codes": []
+  },
+  "errors": [
+    "M2: \n            'IterableSimpleNamespace' object has no attribute 'angle'. This may be caused by a modified or out of date ultralytics\n            'default.yaml' file.\nPlease update your code with 'pip install -U ultralytics' and if necessary replace\n            /usr/local/lib/python3.13/dist-packages/ultralytics/cfg/default.yaml with the latest version from\n            https://github.com/ultralytics/ultralytics/blob/main/ultralytics/cfg/default.yaml\n            "
+  ]
+}
