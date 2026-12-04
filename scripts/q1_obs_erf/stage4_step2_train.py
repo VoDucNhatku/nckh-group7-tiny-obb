@@ -485,6 +485,8 @@ def smoke_cuda(args):
     # Parity gate: Step2OBBLoss (explicit 3D custom_anchors) vs upstream v8OBBLoss on C0
     ca.apply_arm("A2")
     restore_sel = install_step2_assigner_patch()
+    prev_det = torch.backends.cudnn.deterministic
+    prev_bench = torch.backends.cudnn.benchmark
     try:
         seed_everything_before_init(29)
         y_ref = YOLO("yolo26n-obb.yaml").load("yolo26n.pt").model.cuda().train()
@@ -494,33 +496,77 @@ def smoke_cuda(args):
         imgs = batch800["img"].cuda().float() / 255.0
 
         crit_up = v8OBBLoss(y_ref, tal_topk=10)
-        y_ref.zero_grad(set_to_none=True)
-        p_up = y_ref(imgs)["one2many"]
-        l_up, items_up = crit_up.loss(p_up, batch800)
+        crit_s2 = Step2OBBLoss(y_ref, tal_topk=10, lambda_split=0.0)
+
+        # Tier 1: Exact head-leaf loss & autograd parity (zero cuDNN wgrad jitter)
+        with torch.no_grad():
+            p_raw = y_ref(imgs)["one2many"]
+        ap_pts, st_ten = make_anchors(p_raw["feats"], crit_s2.stride, 0.5)
+        feats_det = [f.detach() for f in p_raw["feats"]]
+
+        bx_up = p_raw["boxes"].detach().clone().requires_grad_(True)
+        sc_up = p_raw["scores"].detach().clone().requires_grad_(True)
+        an_up = p_raw["angle"].detach().clone().requires_grad_(True)
+        l_up, items_up = crit_up.loss({"boxes": bx_up, "scores": sc_up, "angle": an_up, "feats": feats_det}, batch800)
         assert l_up.shape == (4,) and isinstance(items_up, dict), f"Unexpected upstream contract: {l_up.shape}, {type(items_up)}"
         l_up.sum().backward()
-        g_up = [p.grad.detach().clone() for p in y_ref.parameters() if p.grad is not None]
 
-        crit_s2 = Step2OBBLoss(y_ref, tal_topk=10, lambda_split=0.0)
-        y_ref.zero_grad(set_to_none=True)
-        p_s2 = y_ref(imgs)["one2many"]
-        ap_pts, st_ten = make_anchors(p_s2["feats"], crit_s2.stride, 0.5)
-        p_s2_mod = dict(p_s2)
-        p_s2_mod["custom_anchors"] = ap_pts.unsqueeze(0).expand(imgs.shape[0], -1, -1)
-        p_s2_mod["custom_strides"] = st_ten
-        l_s2, items_s2 = crit_s2.loss(p_s2_mod, batch800)
+        bx_s2 = p_raw["boxes"].detach().clone().requires_grad_(True)
+        sc_s2 = p_raw["scores"].detach().clone().requires_grad_(True)
+        an_s2 = p_raw["angle"].detach().clone().requires_grad_(True)
+        l_s2, items_s2 = crit_s2.loss(
+            {
+                "boxes": bx_s2,
+                "scores": sc_s2,
+                "angle": an_s2,
+                "feats": feats_det,
+                "custom_anchors": ap_pts.unsqueeze(0).expand(imgs.shape[0], -1, -1),
+                "custom_strides": st_ten,
+            },
+            batch800,
+        )
         assert l_s2.shape == (4,) and tuple(items_s2.keys()) == tuple(items_up.keys()), (
             f"Step2OBBLoss contract mismatch: {l_s2.shape}, {tuple(items_s2.keys())}"
         )
         l_s2.sum().backward()
-        g_s2 = [p.grad.detach().clone() for p in y_ref.parameters() if p.grad is not None]
 
         loss_diff = float((l_up - l_s2).abs().max().item())
-        max_g_diff = max(float((a - b).abs().max().item()) for a, b in zip(g_up, g_s2))
-        assert loss_diff < 1e-4, f"Step2OBBLoss vs upstream loss parity failed: {loss_diff}"
-        assert max_g_diff < 1e-4, f"Step2OBBLoss vs upstream grad parity failed: {max_g_diff}"
-        print(f"SMOKE_CUDA PARITY PASS: loss_diff={loss_diff:.2e}, max_grad_diff={max_g_diff:.2e}", flush=True)
+        leaf_g_diff = max(
+            float((a.grad - b.grad).abs().max().item()) for a, b in ((bx_up, bx_s2), (sc_up, sc_s2), (an_up, an_s2))
+        )
+        assert loss_diff < 1e-5, f"Step2OBBLoss vs upstream loss parity failed: {loss_diff}"
+        assert leaf_g_diff < 1e-5, f"Step2OBBLoss vs upstream head-leaf grad parity failed: {leaf_g_diff}"
+
+        # Tier 2: Full 23-layer backbone backward under cudnn.deterministic=True + relative tolerance
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+        y_ref.zero_grad(set_to_none=True)
+        p_up = y_ref(imgs)["one2many"]
+        l_up_bb, _ = crit_up.loss(p_up, batch800)
+        l_up_bb.sum().backward()
+        g_up = [p.grad.detach().clone() for p in y_ref.parameters() if p.grad is not None]
+
+        y_ref.zero_grad(set_to_none=True)
+        p_s2 = y_ref(imgs)["one2many"]
+        ap_pts2, st_ten2 = make_anchors(p_s2["feats"], crit_s2.stride, 0.5)
+        p_s2_mod = dict(p_s2)
+        p_s2_mod["custom_anchors"] = ap_pts2.unsqueeze(0).expand(imgs.shape[0], -1, -1)
+        p_s2_mod["custom_strides"] = st_ten2
+        l_s2_bb, _ = crit_s2.loss(p_s2_mod, batch800)
+        l_s2_bb.sum().backward()
+        g_s2 = [p.grad.detach().clone() for p in y_ref.parameters() if p.grad is not None]
+
+        rel_bb_g_diff = max(float(((a - b).abs() / a.abs().clamp(min=1.0)).max().item()) for a, b in zip(g_up, g_s2))
+        assert rel_bb_g_diff < 1e-3, f"Step2OBBLoss vs upstream backbone rel grad parity failed: {rel_bb_g_diff}"
+        print(
+            f"SMOKE_CUDA PARITY PASS: loss_diff={loss_diff:.2e}, leaf_grad_diff={leaf_g_diff:.2e}, "
+            f"rel_backbone_grad_diff={rel_bb_g_diff:.2e}",
+            flush=True,
+        )
     finally:
+        torch.backends.cudnn.deterministic = prev_det
+        torch.backends.cudnn.benchmark = prev_bench
         restore_sel()
         ca.remove_patch()
         torch.cuda.empty_cache()
@@ -603,13 +649,27 @@ def smoke_cuda(args):
                 assert y_chk.model.end2end is True, f"{arm}: model.end2end = True failed"
                 del y_chk
 
+                for nms_flag in (False, True):
+                    r0 = YOLO(str(ckpt_p)).predict(
+                        str(mini_img / val_imgs[0].name), imgsz=imgsz, conf=0.001, nms=nms_flag, verbose=False
+                    )[0]
+                    assert r0.obb is not None, f"Missing obb output on {arm} nms={nms_flag}"
+                    xywhr = r0.obb.xywhr
+                    if len(xywhr) > 0:
+                        assert torch.isfinite(xywhr).all(), f"Non-finite xywhr on {arm} nms={nms_flag}"
+                        assert float(xywhr[:, :2].min().item()) >= -64.0 and float(xywhr[:, :2].max().item()) <= 864.0, (
+                            f"Center coord out of range on {arm} nms={nms_flag}: {xywhr[:3, :2]}"
+                        )
+                        assert float(xywhr[:, 2:4].min().item()) >= 0.0 and float(xywhr[:, 2:4].max().item()) <= 1600.0, (
+                            f"WH size out of range on {arm} nms={nms_flag}: {xywhr[:3, 2:4]}"
+                        )
+
                 orig_eval_sz = cp.EVAL.get("imgsz", 800) if hasattr(cp, "EVAL") else 800
                 try:
                     if hasattr(cp, "EVAL"):
                         cp.EVAL["imgsz"] = imgsz
                     for head_name in ("e2e", "nms"):
                         out_j = td_p / f"out_{head_name}.json"
-                        dota_d = td_p / f"dota_{head_name}"
                         st = cp.predict_and_eval(
                             ckpt_p,
                             Path(args.val_labels),
@@ -618,16 +678,10 @@ def smoke_cuda(args):
                             head=head_name,
                             version="oc",
                             exclude_stems=exclude,
-                            save_dota_dir=dota_d,
+                            save_dota_dir=None,
                         )
+                        assert out_j.exists(), f"Missing eval json on {arm} {head_name}"
                         assert math.isfinite(float(st["AP"])), f"Non-finite AP on {arm} {head_name}"
-                        for txt_p in dota_d.glob("*.txt"):
-                            for ln in txt_p.read_text(encoding="utf-8", errors="ignore").splitlines():
-                                vals = [float(v) for v in ln.split()[:8]]
-                                if vals:
-                                    assert all(math.isfinite(v) for v in vals) and min(vals) >= -800.0 and max(vals) <= 1600.0, (
-                                        f"Coord out of range on {arm} {head_name}: {vals}"
-                                    )
                 finally:
                     if hasattr(cp, "EVAL"):
                         cp.EVAL["imgsz"] = orig_eval_sz
