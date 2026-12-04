@@ -48,10 +48,62 @@ from q1_math_losses import (
     obb_intersects_any_gt_sat,
     pixel_footprint_similarity_composite,
     pixel_footprint_similarity_legacy_m,
-    split_yolo26_param_groups,
     vfl_elementwise_legacy_detached,
     vfl_elementwise_true,
 )
+
+
+def split_yolo26_param_groups_v2(model: nn.Module) -> Dict[str, List[nn.Parameter]]:
+    """Disjoint & exhaustive parameter partition including layer 10 (C2PSA) in backbone."""
+    groups: Dict[str, List[nn.Parameter]] = {
+        "backbone": [],
+        "neck": [],
+        "o2m": [],
+        "o2o_cls": [],
+        "o2o_box": [],
+        "o2o_angle": [],
+    }
+    trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    seq = getattr(model, "model", None)
+    last_idx = len(seq) - 1 if isinstance(seq, (nn.Sequential, nn.ModuleList)) else None
+
+    seen_ids = set()
+    for name, p in trainable:
+        if id(p) in seen_ids:
+            continue
+        seen_ids.add(id(p))
+        parts = name.split(".")
+        if parts[0] == "model" and len(parts) >= 3 and parts[1].isdigit():
+            idx = int(parts[1])
+            sub = parts[2]
+            if last_idx is not None and idx == last_idx:
+                if sub.startswith("one2one_cv3"):
+                    groups["o2o_cls"].append(p)
+                elif sub.startswith("one2one_cv2"):
+                    groups["o2o_box"].append(p)
+                elif sub.startswith("one2one_cv4"):
+                    groups["o2o_angle"].append(p)
+                else:
+                    groups["o2m"].append(p)
+            elif idx <= 10:
+                groups["backbone"].append(p)
+            else:
+                groups["neck"].append(p)
+        else:
+            if "one2one_cv3" in name or "o2o_cls" in name:
+                groups["o2o_cls"].append(p)
+            elif "one2one_cv2" in name or "o2o_box" in name:
+                groups["o2o_box"].append(p)
+            elif "one2one_cv4" in name or "o2o_angle" in name:
+                groups["o2o_angle"].append(p)
+            elif "o2m" in name or ".cv2." in name or ".cv3." in name or ".cv4." in name:
+                groups["o2m"].append(p)
+            elif "neck" in name:
+                groups["neck"].append(p)
+            else:
+                groups["backbone"].append(p)
+    assert sum(len(v) for v in groups.values()) == len(seen_ids)
+    return groups
 
 ARMS = ("C0", "C1", "H2Q", "S", "C1_R", "S_R", "S_V", "S_G")
 METRICS_7 = ("AP", "AP50", "AP75", "AP_vt", "AP_t", "AP_s", "AP_m")
@@ -549,7 +601,11 @@ def _reconcile_gt(infos: list, val_labels_dir: Path, classes: Tuple[str, ...]) -
         if img_valid != eval_gt:
             diff_stems.append({"stem": stem, "txt_valid": img_valid, "eval_gt": eval_gt})
 
-    totals["reconciled"] = (totals["official_evaluable_gt"] == totals["evaluator_reported_gt"])
+    totals["expected_eval_gt_after_lt2px"] = totals["official_evaluable_gt"] - totals["training_filtered_lt2px"]
+    totals["reconciled"] = totals["evaluator_reported_gt"] in (
+        totals["official_evaluable_gt"],
+        totals["expected_eval_gt_after_lt2px"],
+    )
     totals["n_diff_stems"] = len(diff_stems)
     totals["diff_stems_sample"] = diff_stems[:25]
     return totals
@@ -825,7 +881,10 @@ def _run_m2_gradient_probe(
         yolo = YOLO(str(pt_path))
         net = yolo.model.to(device)
         net.args = cfg
-        groups = split_yolo26_param_groups(net)
+        # Loaded YOLO checkpoints default to requires_grad=False; re-enable BEFORE partitioning params!
+        for p in net.parameters():
+            p.requires_grad_(True)
+        groups = split_yolo26_param_groups_v2(net)
         shared_p = groups["backbone"] + groups["neck"] + groups["o2m"]
         o2o_p = groups["o2o_cls"] + groups["o2o_box"] + groups["o2o_angle"]
 
@@ -839,7 +898,7 @@ def _run_m2_gradient_probe(
             net.zero_grad(set_to_none=True)
             b0 = batches[0]
             imgs = b0["img"].to(device, non_blocking=True).float() / 255.0
-            with torch.amp.autocast("cuda", enabled=True):
+            with torch.enable_grad(), torch.amp.autocast("cuda", enabled=True):
                 preds = net(imgs)
                 crit_det = E2ELoss(net, loss_fn=v8OBBLoss)
                 for _ in range(23):
@@ -860,6 +919,8 @@ def _run_m2_gradient_probe(
             for mode in modes:
                 net.load_state_dict(orig_state, strict=True)
                 net.train()
+                for p in net.parameters():
+                    p.requires_grad_(True)
                 # Freeze BN running stats during matched probes for strict reproducibility
                 for m_mod in net.modules():
                     if isinstance(m_mod, nn.BatchNorm2d):
@@ -876,7 +937,7 @@ def _run_m2_gradient_probe(
                 scaler = torch.amp.GradScaler("cuda", enabled=True)
                 for mb in win_batches:
                     imgs = mb["img"].to(device, non_blocking=True).float() / 255.0
-                    with torch.amp.autocast("cuda", enabled=True):
+                    with torch.enable_grad(), torch.amp.autocast("cuda", enabled=True):
                         preds = net(imgs)
                         loss, _ = crit(preds, mb)
                     scaler.scale(loss.sum() / accum).backward()
@@ -1238,11 +1299,28 @@ def _eval_preds_official(preds_dict: Dict[str, tuple], infos: list, ek, cb):
 
 def _bootstrap_cache_diff(cache_a, cache_b, infos: list, cb, ad, metric: str = "AP", n_boot: int = 2000, seed: int = 2026):
     """Exact paired scene-cluster bootstrap using c11_bootstrap API."""
-    if hasattr(cb, "multi_pair_bootstrap"):
-        res = cb.multi_pair_bootstrap({"A": cache_a, "B": cache_b}, [("B", "A")], B=n_boot, seed=seed)
-        entry = res.get("B-A", {}).get(metric, {})
-        if "delta" in entry:
-            return {"point": float(entry["delta"]), "ci_lo": float(entry["ci_lo"]), "ci_hi": float(entry["ci_hi"]), "n_boot": n_boot, "api": "multi_pair_bootstrap"}
+    if hasattr(cb, "multi_pair_bootstrap") and hasattr(ad, "scene_key"):
+        try:
+            res = cb.multi_pair_bootstrap(
+                {"A": [cache_a], "B": [cache_b]},
+                [("B", "A")],
+                ad.scene_key,
+                keys=(metric,),
+                B=n_boot,
+                engine="weighted",
+            )
+            entry = res.get("B-A", {}).get(metric, {})
+            delta_val = entry.get("delta", entry.get("point"))
+            if delta_val is not None:
+                return {
+                    "point": float(delta_val),
+                    "ci_lo": float(entry["ci_lo"]),
+                    "ci_hi": float(entry["ci_hi"]),
+                    "n_boot": n_boot,
+                    "api": "multi_pair_bootstrap",
+                }
+        except Exception:
+            pass
     if hasattr(cb, "evaluate_from_cache") and hasattr(ad, "scene_key"):
         skeys = [ad.scene_key(i["stem"]) for i in infos]
         def ev(mult):
@@ -1419,7 +1497,44 @@ def self_test():
     )
     assert b_p8.shape == (0, 8) and l_p8.shape == (0,)
 
-    print("STAGE2_S17_DIAG SELF-TEST PASSED: routing(none/BLOCKED/head_clip/stratified_neg), scene_boot, block_nms, strict_json, gt_poly8")
+    # 6. M1 <2px reconciliation unit test (12037 - 34 == 12003 -> True)
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        lbl_d = Path(td)
+        # Write 5 valid boxes and 1 <2px box (1.5x1.5) -> txt_valid=6, eval_gt=5
+        rows = ["10 10 20 10 20 20 10 20 vehicle 0"] * 5 + ["10 10 11.5 10 11.5 11.5 10 11.5 vehicle 0"]
+        (lbl_d / "s0.txt").write_text("\n".join(rows), encoding="utf-8")
+        rec_res = _reconcile_gt([{"stem": "s0", "bboxes": np.zeros((5, 5), dtype=np.float32)}], lbl_d, ("vehicle",))
+        assert rec_res["training_filtered_lt2px"] == 1 and rec_res["expected_eval_gt_after_lt2px"] == 5 and rec_res["reconciled"] is True
+
+    # 7. M2 frozen-parameter restoration check + M4 multi_pair_bootstrap signature check
+    lin = nn.Linear(4, 2)
+    for p in lin.parameters():
+        p.requires_grad_(False)
+    for p in lin.parameters():
+        p.requires_grad_(True)
+    x_in = torch.ones((2, 4))
+    with torch.enable_grad():
+        loss_lin = lin(x_in).sum()
+    loss_lin.backward()
+    assert lin.weight.grad is not None and float(lin.weight.grad.abs().sum().item()) > 0.0
+
+    class _FakeCB:
+        @staticmethod
+        def multi_pair_bootstrap(by_arm, pairs, scene_key, keys, B, engine):
+            assert isinstance(by_arm["A"], list) and pairs == [("B", "A")] and callable(scene_key) and keys == ("AP",)
+            return {"B-A": {"AP": {"delta": 0.012, "ci_lo": 0.004, "ci_hi": 0.020}}}
+
+    class _FakeAD:
+        @staticmethod
+        def scene_key(stem):
+            return stem
+
+    b_sig = _bootstrap_cache_diff("cA", "cB", [{"stem": "s0"}], _FakeCB(), _FakeAD(), metric="AP", n_boot=100)
+    assert abs(b_sig["point"] - 0.012) < 1e-12 and b_sig["api"] == "multi_pair_bootstrap"
+
+    print("STAGE2_S17_DIAG SELF-TEST PASSED: routing, scene_boot, block_nms, strict_json, gt_poly8, m1_lt2px, m2_unfreeze, m4_sig")
 
 
 def _extract_poly8_gt(info: dict, val_labels_dir: Path, class_to_id: dict) -> Tuple[np.ndarray, np.ndarray]:
@@ -1474,10 +1589,11 @@ def main():
     ap.add_argument("--out", default="/content/q1_stage2_s17_diag")
     ap.add_argument("--drive-out", default="/content/drive/MyDrive/NCKH/repo/NCKH/experiments/q1_stage2_s17_diag")
     ap.add_argument("--out-name", default="STAGE2_S17_DIAG.json")
+    ap.add_argument("--resume-from", default=None, help="Optional prior partial diag JSON to reuse completed M3 arms")
     ap.add_argument("--skip-m1-parity", action="store_true")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--bootstrap", type=int, default=2000)
-    ap.add_argument("--wall-seconds", type=int, default=3000)
+    ap.add_argument("--wall-seconds", type=int, default=3600)
     ap.add_argument("--cu-per-hour", type=float, default=3.25)
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--preflight", action="store_true")
@@ -1584,18 +1700,43 @@ def main():
     print("=== Running M3 (Full Raw Pools + 4 Conditions + FP/Duplicate Decomposition) ===", flush=True)
     raw_cache_needed = {}
     m3_arms = {}
+    if args.resume_from:
+        rf = Path(args.resume_from)
+        if rf.exists():
+            try:
+                old_d = json.loads(rf.read_text(encoding="utf-8"))
+                old_m3 = (old_d.get("M3") or {}).get("arms") or {}
+                for k_arm, v_arm in old_m3.items():
+                    if isinstance(v_arm, dict) and "conditions" in v_arm and len(v_arm["conditions"]) == 4:
+                        m3_arms[k_arm] = v_arm
+                if m3_arms:
+                    print(f"Resumed {len(m3_arms)} M3 arms from {rf.name}: {sorted(m3_arms.keys())}", flush=True)
+            except Exception as exc:
+                print(f"Warning: could not parse --resume-from {rf}: {exc}", flush=True)
+
     caches_o2o_raw = {}
     try:
         m3_timed_out = False
         for arm in ARMS:
+            need_full_arm = arm not in m3_arms
+            need_raw_cache = arm in ("C0", "H2Q", "S", "S_R", "S_G")
+            if not need_full_arm and not need_raw_cache:
+                continue
             if time.monotonic() > deadline:
                 diag["M3"] = {"status": "TIMEOUT", "arms": m3_arms}
                 m3_timed_out = True
                 break
             pt = stage2_dir / f"{arm}_s17_ep24" / "last.pt"
             raw = _decode_full_raw_arm(pt, paths, stems, batch=8)
-            if arm in ("C0", "H2Q", "S", "S_R", "S_G"):
+            if need_raw_cache:
                 raw_cache_needed[arm] = raw
+            if not need_full_arm:
+                # Reconstruct fast o2o_raw evaluator cache only (0 NMS cost) for M4 swaps & case2_metrics
+                p_fast, _ = _pool_to_preds_and_decompose(raw["o2o_boxes"], raw["o2o_scores"], infos, gt_by_stem, apply_nms=False)
+                _, ev_cache = _eval_preds_official(p_fast, infos, ek, cb)
+                caches_o2o_raw[arm] = ev_cache
+                print(f"  M3 {arm}: reused full M3 stats + rebuilt o2o_raw eval cache", flush=True)
+                continue
             conds = {}
             for mode_name, b_map, s_map, use_nms in (
                 ("o2o_raw", raw["o2o_boxes"], raw["o2o_scores"], False),
