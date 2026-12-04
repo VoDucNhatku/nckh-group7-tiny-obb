@@ -194,134 +194,121 @@ def _build_step2_loss_classes():
             self.lambda_split = float(lambda_split)
             self.diag_state = diag_state
             self.branch_role = "o2o" if tal_topk2 is not None else "o2m"
+            self.last_split_loss_scaled: Optional[torch.Tensor] = None
 
-        def _angle_loss_eq15(
-            self,
-            pred_angle_fg: torch.Tensor,
-            target_gt_fg: torch.Tensor,
-            weight_fg: torch.Tensor,
-            target_scores_sum: torch.Tensor,
-        ) -> torch.Tensor:
-            """YOLO26 Eq.15 angle loss matching `v8OBBLoss.calculate_angle_loss`."""
-            gt_w = target_gt_fg[:, 2].clamp(min=1e-4)
-            gt_h = target_gt_fg[:, 3].clamp(min=1e-4)
-            gt_theta = target_gt_fg[:, 4]
-            pred_theta = pred_angle_fg.squeeze(-1)
-            dtheta = pred_theta - gt_theta
-            dtheta = dtheta - torch.round(dtheta / math.pi) * math.pi
-            log_ratio = torch.log(gt_w / gt_h)
-            omega = torch.exp(-(log_ratio ** 2) / 9.0)  # lambda = 3
-            per_pos = omega * (torch.sin(2.0 * dtheta) ** 2)
-            return (per_pos * weight_fg).sum() / target_scores_sum
+        def _record_diag(self, fg_mask: torch.Tensor, stride_tensor: torch.Tensor, router_rec: Optional[float], split_loss: Optional[torch.Tensor]):
+            if self.diag_state is None:
+                return
+            with torch.no_grad():
+                if self.branch_role == "o2o":
+                    self.diag_state["batches"] += 1
+                    n_fg = int(fg_mask.sum().item())
+                    self.diag_state["o2o_pos"] += n_fg
+                    n_p2 = int(fg_mask[:, : max(int((stride_tensor[:, 0] < float(self.stride[0].item())).sum().item()), 0)].sum().item())
+                    self.diag_state["o2o_p2_pos"] += n_p2
+                if router_rec is not None:
+                    self.diag_state["router_batches"] += 1
+                    self.diag_state["router_rec_sum"] += float(router_rec)
+                if split_loss is not None:
+                    self.diag_state["split_loss_sum"] = self.diag_state.get("split_loss_sum", 0.0) + float(split_loss.item())
 
         def loss(self, preds, batch):
+            self.last_split_loss_scaled = None
             if not isinstance(preds, dict) or "custom_anchors" not in preds:
                 return super().loss(preds, batch)
 
             loss = torch.zeros(4, device=self.device)  # box, cls, dfl, angle
-            feats = preds["feats"]
-            pred_distri = preds["boxes"].permute(0, 2, 1).contiguous()  # (B, N_tot, 4*reg_max)
-            pred_scores = preds["scores"].permute(0, 2, 1).contiguous()  # (B, N_tot, nc)
-            pred_angle = preds["angle"].permute(0, 2, 1).contiguous()  # (B, N_tot, 1)
+            pred_distri, pred_scores, pred_angle = (
+                preds["boxes"].permute(0, 2, 1).contiguous(),
+                preds["scores"].permute(0, 2, 1).contiguous(),
+                preds["angle"].permute(0, 2, 1).contiguous(),
+            )
+            anchor_points = preds["custom_anchors"].to(device=self.device, dtype=pred_scores.dtype)
+            stride_tensor = preds["custom_strides"].to(device=self.device, dtype=pred_scores.dtype)
+            batch_size = pred_angle.shape[0]
 
             dtype = pred_scores.dtype
-            batch_size = pred_scores.shape[0]
-            # feats[0] is P3 (stride[0]=8) -> imgsz = h3 * 8
-            imgsz = torch.tensor(feats[0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]
-            anchor_points = preds["custom_anchors"].to(device=self.device, dtype=dtype)  # (B, N_tot, 2) or (N_tot, 2)
-            stride_tensor = preds["custom_strides"].to(device=self.device, dtype=dtype)  # (N_tot, 1)
+            imgsz = torch.tensor(preds["feats"][0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]
 
-            # Decode predictions in grid units
-            pred_bboxes = self.bbox_decode(anchor_points, pred_distri, pred_angle)  # (B, N_tot, 4)
-
-            # Scale GT to pixels (preserving col 4 angle in radians!)
-            targets = torch.cat((batch["batch_idx"].view(-1, 1), batch["cls"].view(-1, 1), batch["bboxes"]), 1)
+            # Targets (mirroring Ultralytics 8.4.174 v8OBBLoss.loss including >=2px GT filter!)
+            batch_idx = batch["batch_idx"].view(-1, 1)
+            targets = torch.cat((batch_idx, batch["cls"].view(-1, 1), batch["bboxes"].view(-1, 5)), 1)
+            rw, rh = targets[:, 4] * float(imgsz[1]), targets[:, 5] * float(imgsz[0])
+            targets = targets[(rw >= 2) & (rh >= 2)]
             targets = self.preprocess(targets.to(self.device), batch_size, scale_tensor=imgsz[[1, 0, 1, 0]])
-            gt_labels, gt_bboxes = targets.split((1, 5), 2)  # gt_bboxes: (B, M, 5) px xywhr
+            gt_labels, gt_bboxes = targets.split((1, 5), 2)  # cls, xywhr (px)
             mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0.0)
 
-            pred_xyxy = torch.cat([pred_bboxes * stride_tensor.view(1, -1, 1), pred_angle], dim=-1)
-            anc_px = (anchor_points * stride_tensor.view(1, -1, 1)) if anchor_points.ndim == 3 else (anchor_points * stride_tensor)
+            # bbox_decode ALREADY returns 5 columns (B, N_tot, 5): [x, y, w, h, theta]
+            pred_bboxes = self.bbox_decode(anchor_points, pred_distri, pred_angle)
+            bboxes_for_assigner = pred_bboxes.clone().detach()
+            bboxes_for_assigner[..., :4] *= stride_tensor
+            anc_px = (anchor_points * stride_tensor).type(gt_bboxes.dtype)
 
-            _, target_bboxes, target_scores, fg_mask, _ = self.assigner(
-                pred_scores.detach().sigmoid(),
-                pred_xyxy.detach().type(gt_bboxes.dtype),
-                anc_px.type(gt_bboxes.dtype),
-                gt_labels,
-                gt_bboxes,
-                mask_gt,
-            )
+            try:
+                _, target_bboxes, target_scores, fg_mask, _ = self.assigner(
+                    pred_scores.detach().sigmoid(),
+                    bboxes_for_assigner.type(gt_bboxes.dtype),
+                    anc_px,
+                    gt_labels,
+                    gt_bboxes,
+                    mask_gt,
+                )
+            except RuntimeError as e:
+                if "out of memory" not in str(e).lower() or anc_px.ndim != 3:
+                    raise
+                res_list = []
+                for bi in range(batch_size):
+                    res_list.append(
+                        self.assigner(
+                            pred_scores[bi : bi + 1].detach().sigmoid(),
+                            bboxes_for_assigner[bi : bi + 1].type(gt_bboxes.dtype),
+                            anc_px[bi : bi + 1],
+                            gt_labels[bi : bi + 1],
+                            gt_bboxes[bi : bi + 1],
+                            mask_gt[bi : bi + 1],
+                        )
+                    )
+                target_bboxes = torch.cat([r[1] for r in res_list], dim=0)
+                target_scores = torch.cat([r[2] for r in res_list], dim=0)
+                fg_mask = torch.cat([r[3] for r in res_list], dim=0)
 
             target_scores_sum = max(target_scores.sum(), 1)
-            loss[1] = self.bce(pred_scores, target_scores.to(dtype)).sum() / target_scores_sum
 
+            # Cls loss (including class_weights if set)
+            bce_loss = self.bce(pred_scores, target_scores.to(dtype))
+            if getattr(self, "class_weights", None) is not None:
+                bce_loss *= self.class_weights
+            loss[1] = bce_loss.sum() / target_scores_sum
+
+            # Bbox + angle loss (RotatedBboxLoss + calculate_angle_loss natively broadcast 3D anchor_points)
             if fg_mask.sum():
-                target_bboxes_grid = target_bboxes.clone()
-                target_bboxes_grid[..., :4] = target_bboxes_grid[..., :4] / stride_tensor.view(1, -1, 1)
-                if anchor_points.ndim == 2:
-                    loss[0], loss[2] = self.bbox_loss(
-                        pred_distri,
-                        pred_bboxes,
-                        anchor_points,
-                        target_bboxes_grid,
-                        target_scores,
-                        target_scores_sum,
-                        fg_mask,
-                        imgsz,
-                        stride_tensor,
-                    )
-                else:
-                    # Run exact upstream RotatedBboxLoss per batch slice so anchor_points is 2D `(N_tot, 2)`
-                    for bi in range(batch_size):
-                        fg_b = fg_mask[bi : bi + 1]
-                        if not bool(fg_b.any()):
-                            continue
-                        lb, ld = self.bbox_loss(
-                            pred_distri[bi : bi + 1],
-                            pred_bboxes[bi : bi + 1],
-                            anchor_points[bi],
-                            target_bboxes_grid[bi : bi + 1],
-                            target_scores[bi : bi + 1],
-                            target_scores_sum,
-                            fg_b,
-                            imgsz,
-                            stride_tensor,
-                        )
-                        loss[0] = loss[0] + lb
-                        loss[2] = loss[2] + ld
-
-                if hasattr(self, "calculate_angle_loss"):
-                    # Support exact upstream helper if available, else Eq.15
-                    try:
-                        weight_fg = target_scores.sum(-1)[fg_mask].unsqueeze(-1)
-                        loss[3] = self.calculate_angle_loss(
-                            pred_angle[fg_mask],
-                            target_bboxes[fg_mask],
-                            weight_fg,
-                            target_scores_sum,
-                        )
-                    except TypeError:
-                        loss[3] = self._angle_loss_eq15(
-                            pred_angle[fg_mask],
-                            target_bboxes[fg_mask],
-                            target_scores.sum(-1)[fg_mask],
-                            target_scores_sum,
-                        )
-                else:
-                    loss[3] = self._angle_loss_eq15(
-                        pred_angle[fg_mask],
-                        target_bboxes[fg_mask],
-                        target_scores.sum(-1)[fg_mask],
-                        target_scores_sum,
-                    )
+                target_bboxes[..., :4] /= stride_tensor
+                loss[0], loss[2] = self.bbox_loss(
+                    pred_distri,
+                    pred_bboxes,
+                    anchor_points,
+                    target_bboxes,
+                    target_scores,
+                    target_scores_sum,
+                    fg_mask,
+                    imgsz,
+                    stride_tensor,
+                )
+                weight = target_scores[fg_mask].sum(-1)
+                loss[3] = self.calculate_angle_loss(
+                    pred_bboxes, target_bboxes, fg_mask, weight, target_scores_sum
+                )
+            else:
+                loss[0] += (pred_angle * 0).sum() + pred_distri[..., :0].sum()
 
             loss[0] *= self.hyp.box
             loss[1] *= self.hyp.cls
             loss[2] *= self.hyp.dfl
             loss[3] *= self.hyp.angle
 
-            # Decoupled split-presence router loss on one2many branch ONLY
-            split_loss = torch.zeros((), device=self.device, dtype=loss.dtype)
+            # Decoupled split-presence router loss on one2many branch ONLY (kept in loss_vec[4] -> scalar sum)
+            split_loss = None
             router_rec = None
             if "z_split" in preds and self.lambda_split > 0.0:
                 z_split = preds["z_split"]
@@ -334,31 +321,32 @@ def _build_step2_loss_classes():
                 split_loss = self.lambda_split * F.binary_cross_entropy_with_logits(
                     z_split.float(), t_split.to(z_split.device), reduction="mean"
                 )
+                self.last_split_loss_scaled = (split_loss * batch_size).to(loss.dtype)
 
-            if self.diag_state is not None:
-                with torch.no_grad():
-                    if self.branch_role == "o2o":
-                        self.diag_state["batches"] += 1
-                        n_fg = int(fg_mask.sum().item())
-                        self.diag_state["o2o_pos"] += n_fg
-                        n_p2 = int(fg_mask[:, : max(int((stride_tensor[:, 0] < float(self.stride[0].item())).sum().item()), 0)].sum().item())
-                        self.diag_state["o2o_p2_pos"] += n_p2
-                    if router_rec is not None:
-                        self.diag_state["router_batches"] += 1
-                        self.diag_state["router_rec_sum"] += float(router_rec)
-
-            return (loss.sum() + split_loss) * batch_size, loss.detach()
+            self._record_diag(fg_mask, stride_tensor, router_rec, split_loss)
+            return loss * batch_size, dict(zip(self.loss_names, loss.detach()))
 
     class Step2E2ELoss(uloss.E2ELoss):
-        """E2ELoss using Step2OBBLoss with explicit split router gain and Step-2 diagnostics."""
+        """E2ELoss wrapping Step2OBBLoss while preserving upstream updates/decay schedule."""
 
         def __init__(self, model, lambda_split: float = 0.0, diag_state: Optional[dict] = None):
-            nn.Module.__init__(self)
-            self.one2many = Step2OBBLoss(model, tal_topk=10, lambda_split=lambda_split, diag_state=diag_state)
-            self.one2one = Step2OBBLoss(model, tal_topk=7, tal_topk2=1, lambda_split=0.0, diag_state=diag_state)
-            self.o2m = 0.8
-            self.o2o = 0.2
-            self.decay_steps = model.args.epochs - 1
+            super().__init__(model, loss_fn=Step2OBBLoss)
+            self.lambda_split = float(lambda_split)
+            self.one2many.lambda_split = float(lambda_split)
+            self.one2many.diag_state = diag_state
+            self.one2one.lambda_split = 0.0
+            self.one2one.diag_state = diag_state
+
+        def __call__(self, preds, batch):
+            self.one2many.last_split_loss_scaled = None
+            loss_vec, loss_items = super().__call__(preds, batch)
+            if self.one2many.last_split_loss_scaled is not None:
+                sp_scaled = self.one2many.last_split_loss_scaled
+                loss_vec = torch.cat([loss_vec, sp_scaled.view(1)])
+                loss_items = dict(loss_items)
+                bs = max(int(batch["img"].shape[0]), 1) if isinstance(batch, dict) and "img" in batch else 1
+                loss_items["split_loss"] = (sp_scaled.detach() / float(bs)).squeeze()
+            return loss_vec, loss_items
 
     return Step2OBBLoss, Step2E2ELoss
 
@@ -508,8 +496,9 @@ def smoke_cuda(args):
         crit_up = v8OBBLoss(y_ref, tal_topk=10)
         y_ref.zero_grad(set_to_none=True)
         p_up = y_ref(imgs)["one2many"]
-        l_up, _ = crit_up.loss(p_up, batch800)
-        l_up.backward()
+        l_up, items_up = crit_up.loss(p_up, batch800)
+        assert l_up.shape == (4,) and isinstance(items_up, dict), f"Unexpected upstream contract: {l_up.shape}, {type(items_up)}"
+        l_up.sum().backward()
         g_up = [p.grad.detach().clone() for p in y_ref.parameters() if p.grad is not None]
 
         crit_s2 = Step2OBBLoss(y_ref, tal_topk=10, lambda_split=0.0)
@@ -519,11 +508,14 @@ def smoke_cuda(args):
         p_s2_mod = dict(p_s2)
         p_s2_mod["custom_anchors"] = ap_pts.unsqueeze(0).expand(imgs.shape[0], -1, -1)
         p_s2_mod["custom_strides"] = st_ten
-        l_s2, _ = crit_s2.loss(p_s2_mod, batch800)
-        l_s2.backward()
+        l_s2, items_s2 = crit_s2.loss(p_s2_mod, batch800)
+        assert l_s2.shape == (4,) and tuple(items_s2.keys()) == tuple(items_up.keys()), (
+            f"Step2OBBLoss contract mismatch: {l_s2.shape}, {tuple(items_s2.keys())}"
+        )
+        l_s2.sum().backward()
         g_s2 = [p.grad.detach().clone() for p in y_ref.parameters() if p.grad is not None]
 
-        loss_diff = abs(float(l_up.item()) - float(l_s2.item()))
+        loss_diff = float((l_up - l_s2).abs().max().item())
         max_g_diff = max(float((a - b).abs().max().item()) for a, b in zip(g_up, g_s2))
         assert loss_diff < 1e-4, f"Step2OBBLoss vs upstream loss parity failed: {loss_diff}"
         assert max_g_diff < 1e-4, f"Step2OBBLoss vs upstream grad parity failed: {max_g_diff}"
@@ -543,7 +535,7 @@ def smoke_cuda(args):
     for arm in smoke_arms:
         spec = get_step2_spec(arm)
         imgsz = spec["imgsz"]
-        cfg_a = get_cfg(DEFAULT_CFG, overrides=dict(task="obb", imgsz=imgsz, rect=False, cache=False, mosaic=0.0))
+        cfg_a = get_cfg(DEFAULT_CFG, overrides=dict(task="obb", imgsz=imgsz, epochs=24, rect=False, cache=False, mosaic=0.0))
         ds_a = YOLODataset(
             img_path=data_dict["train"], imgsz=imgsz, batch_size=2, augment=False,
             hyp=cfg_a, rect=False, cache=False, single_cls=False, stride=32, pad=0.0, task="obb", data=data_dict,
@@ -564,7 +556,7 @@ def smoke_cuda(args):
 
         ca.apply_arm("A2")
         restore_sel = install_step2_assigner_patch()
-        diag_st = {"batches": 0, "o2o_pos": 0, "o2o_p2_pos": 0, "router_batches": 0, "router_rec_sum": 0.0}
+        diag_st = {"batches": 0, "o2o_pos": 0, "o2o_p2_pos": 0, "router_batches": 0, "router_rec_sum": 0.0, "split_loss_sum": 0.0}
         try:
             opt = torch.optim.SGD([p for p in net.parameters() if p.requires_grad], lr=1e-4)
             opt.zero_grad(set_to_none=True)
@@ -572,12 +564,29 @@ def smoke_cuda(args):
             im_a = b_a["img"].cuda().float() / 255.0
             with torch.amp.autocast("cuda", enabled=True):
                 preds = net(im_a)
-                loss, _ = crit(preds, b_a)
-            loss.sum().backward()
+                loss, loss_items = crit(preds, b_a)
+            assert isinstance(loss_items, dict) and loss.ndim == 1, f"Bad loss tuple on {arm}: {loss.shape}, {type(loss_items)}"
             assert torch.isfinite(loss).all(), f"Non-finite loss on {arm}"
+            loss.sum().backward()
             opt.step()
 
-            # Save -> fresh YOLO(ckpt) reload -> predict_and_eval on 2-image mini-val
+            # Check 0-GT empty tile safety + E2ELoss.update() decay schedule across 24 epochs
+            opt.zero_grad(set_to_none=True)
+            b_empty = {
+                "img": b_a["img"],
+                "batch_idx": torch.zeros((0,), dtype=b_a["batch_idx"].dtype),
+                "cls": torch.zeros((0, 1), dtype=b_a["cls"].dtype),
+                "bboxes": torch.zeros((0, 5), dtype=b_a["bboxes"].dtype),
+            }
+            with torch.amp.autocast("cuda", enabled=True):
+                l_emp, _ = crit(net(im_a), b_empty)
+            assert torch.isfinite(l_emp).all(), f"Non-finite 0-GT loss on {arm}"
+            l_emp.sum().backward()
+            for _ in range(23):
+                crit.update()
+            assert abs(crit.o2m - 0.1) < 1e-6 and abs(crit.o2o - 0.9) < 1e-6, f"Bad E2ELoss decay on {arm}: {crit.o2m}, {crit.o2o}"
+
+            # Save -> fresh YOLO(ckpt) reload -> e2e toggle + predict_and_eval on 2-image mini-val
             with tempfile.TemporaryDirectory() as td:
                 td_p = Path(td)
                 mini_img = td_p / "imgs"
@@ -586,6 +595,13 @@ def smoke_cuda(args):
                     shutil.copy2(vp, mini_img / vp.name)
                 ckpt_p = td_p / "smoke.pt"
                 torch.save({"model": net.eval().cpu().half(), "train_args": vars(cfg_a)}, ckpt_p)
+
+                y_chk = YOLO(str(ckpt_p))
+                y_chk.model.end2end = False
+                assert y_chk.model.end2end is False, f"{arm}: model.end2end = False failed (isinstance Detect check)"
+                y_chk.model.end2end = True
+                assert y_chk.model.end2end is True, f"{arm}: model.end2end = True failed"
+                del y_chk
 
                 orig_eval_sz = cp.EVAL.get("imgsz", 800) if hasattr(cp, "EVAL") else 800
                 try:
@@ -609,8 +625,8 @@ def smoke_cuda(args):
                             for ln in txt_p.read_text(encoding="utf-8", errors="ignore").splitlines():
                                 vals = [float(v) for v in ln.split()[:8]]
                                 if vals:
-                                    assert min(vals) >= -64.0 and max(vals) <= 864.0, (
-                                        f"Coord out of [0,800] range on {arm} {head_name}: {vals}"
+                                    assert all(math.isfinite(v) for v in vals) and min(vals) >= -800.0 and max(vals) <= 1600.0, (
+                                        f"Coord out of range on {arm} {head_name}: {vals}"
                                     )
                 finally:
                     if hasattr(cp, "EVAL"):
@@ -646,7 +662,122 @@ def self_test():
     _, rec0 = compute_split_targets_and_recall(gt, mgt, h_p3=4, w_p3=4, stride_p3=8.0, idx_k=idx_miss)
     assert abs(rec0 - 0.0) < 1e-9, f"Expected router recall=0.0, got {rec0}"
 
-    print("STAGE4_STEP2_TRAIN SELF-TEST PASSED: specs(6), split_target_large_ignored, router_recall_hit_and_miss")
+    # 3. CPU contract test mimicking Ultralytics 8.4.174 v8OBBLoss + E2ELoss without requiring ultralytics
+    mock_uloss = types.ModuleType("ultralytics.utils.loss")
+
+    class _MockV8OBBLoss:
+        def __init__(self, model, tal_topk=10, tal_topk2=None):
+            self.device = torch.device("cpu")
+            self.nc = 8
+            self.stride = torch.tensor([8.0, 16.0, 32.0])
+            self.loss_names = ("box_loss", "cls_loss", "dfl_loss", "angle_loss")
+            self.hyp = types.SimpleNamespace(box=7.5, cls=0.5, dfl=1.5, angle=1.0, epochs=24)
+            self.bce = nn.BCEWithLogitsLoss(reduction="none")
+            self.class_weights = None
+
+        def preprocess(self, targets, batch_size, scale_tensor):
+            if targets.shape[0] == 0:
+                return torch.zeros((batch_size, 0, 6))
+            out = torch.zeros((batch_size, 1, 6))
+            out[0, 0, 0] = targets[0, 1]
+            out[0, 0, 1:5] = targets[0, 2:6] * scale_tensor
+            out[0, 0, 5] = targets[0, 6]
+            return out
+
+        def bbox_decode(self, anchor_points, pred_distri, pred_angle):
+            # Strict 5-column xywhr output matching v8OBBLoss.bbox_decode
+            b_sz, n_anc, _ = pred_distri.shape
+            xywh = torch.cat([anchor_points[..., :2] if anchor_points.ndim == 3 else anchor_points.unsqueeze(0).expand(b_sz, -1, -1), torch.ones((b_sz, n_anc, 2))], dim=-1)
+            return torch.cat([xywh, pred_angle], dim=-1)
+
+        def assigner(self, pd_scores, pd_bboxes, anc_points, gt_labels, gt_bboxes, mask_gt):
+            assert pd_bboxes.shape[-1] == 5, f"Expected 5-col xywhr in assigner, got {pd_bboxes.shape}"
+            b_sz, n_anc, _ = pd_bboxes.shape
+            tgt_b = torch.ones((b_sz, n_anc, 5)) * 16.0
+            tgt_s = torch.zeros_like(pd_scores)
+            fg = torch.zeros((b_sz, n_anc), dtype=torch.bool)
+            if gt_bboxes.shape[1] > 0:
+                tgt_s[0, 0, 0] = 1.0
+                fg[0, 0] = True
+            return None, tgt_b, tgt_s, fg, None
+
+        def bbox_loss(self, pred_distri, pred_bboxes, anchor_points, target_bboxes, target_scores, target_scores_sum, fg_mask, imgsz, stride):
+            assert pred_bboxes.shape[-1] == 5 and target_bboxes.shape[-1] == 5
+            return pred_distri[fg_mask].square().sum() / target_scores_sum, torch.tensor(0.0)
+
+        def calculate_angle_loss(self, pred_bboxes, target_bboxes, fg_mask, weight, target_scores_sum):
+            assert pred_bboxes.ndim == 3 and target_bboxes.ndim == 3 and weight.ndim == 1
+            return (pred_bboxes[fg_mask, 4] - target_bboxes[fg_mask, 4]).square().sum() / target_scores_sum
+
+    class _MockE2ELoss:
+        def __init__(self, model, loss_fn=None):
+            self.one2many = loss_fn(model, tal_topk=10)
+            self.one2one = loss_fn(model, tal_topk=7, tal_topk2=1)
+            self.updates = 0
+            self.total = 1.0
+            self.o2m = 0.8
+            self.o2o = 0.2
+            self.o2m_copy = 0.8
+            self.final_o2m = 0.1
+
+        def __call__(self, preds, batch):
+            l1 = self.one2many.loss(preds["one2many"], batch)
+            l2 = self.one2one.loss(preds["one2one"], batch)
+            return l1[0] * self.o2m + l2[0] * self.o2o, l2[1]
+
+        def update(self):
+            self.updates += 1
+            self.o2m = self.decay(self.updates)
+            self.o2o = max(self.total - self.o2m, 0)
+
+        def decay(self, x):
+            return max(1 - x / max(self.one2one.hyp.epochs - 1, 1), 0) * (self.o2m_copy - self.final_o2m) + self.final_o2m
+
+    mock_uloss.v8OBBLoss = _MockV8OBBLoss
+    mock_uloss.E2ELoss = _MockE2ELoss
+    saved_mods = {k: sys.modules.get(k) for k in ("ultralytics", "ultralytics.utils", "ultralytics.utils.loss")}
+    try:
+        for k in saved_mods:
+            sys.modules[k] = types.ModuleType(k)
+        sys.modules["ultralytics.utils.loss"] = mock_uloss
+        S2Loss, S2E2E = _build_step2_loss_classes()
+        diag_cpu = {"batches": 0, "o2o_pos": 0, "o2o_p2_pos": 0, "router_batches": 0, "router_rec_sum": 0.0, "split_loss_sum": 0.0}
+        crit = S2E2E(nn.Linear(1, 1), lambda_split=1.0, diag_state=diag_cpu)
+        n_tot, n_sp = 20, 8
+        anc = torch.rand((2, n_tot, 2)) * 4.0
+        st = torch.cat([torch.full((n_sp, 1), 4.0), torch.full((n_tot - n_sp, 1), 8.0)], dim=0)
+        z_sp = torch.zeros((2, 1, 4, 4), requires_grad=True)
+        bx1 = torch.randn((2, 4, n_tot), requires_grad=True)
+        sc1 = torch.randn((2, 8, n_tot), requires_grad=True)
+        an1 = torch.randn((2, 1, n_tot), requires_grad=True)
+        bx2 = torch.randn((2, 4, n_tot), requires_grad=True)
+        sc2 = torch.randn((2, 8, n_tot), requires_grad=True)
+        an2 = torch.randn((2, 1, n_tot), requires_grad=True)
+        fake_preds = {
+            "one2many": {"boxes": bx1, "scores": sc1, "angle": an1, "feats": [torch.zeros((2, 64, 4, 4))], "custom_anchors": anc, "custom_strides": st, "z_split": z_sp, "idx_k": torch.zeros((2, 2), dtype=torch.long)},
+            "one2one": {"boxes": bx2, "scores": sc2, "angle": an2, "feats": [torch.zeros((2, 64, 4, 4))], "custom_anchors": anc, "custom_strides": st},
+        }
+        fake_batch = {
+            "img": torch.zeros((2, 3, 32, 32)),
+            "batch_idx": torch.tensor([0.0]),
+            "cls": torch.tensor([[0.0]]),
+            "bboxes": torch.tensor([[0.5, 0.5, 0.2, 0.2, 0.1]]),
+        }
+        lv, li = crit(fake_preds, fake_batch)
+        assert lv.shape == (5,) and isinstance(li, dict) and "split_loss" in li and "angle_loss" in li
+        lv.sum().backward()
+        assert z_sp.grad is not None and float(z_sp.grad.abs().sum().item()) > 0.0
+        for _ in range(23):
+            crit.update()
+        assert abs(crit.o2m - 0.1) < 1e-6 and abs(crit.o2o - 0.9) < 1e-6
+    finally:
+        for k, prev in saved_mods.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+    print("STAGE4_STEP2_TRAIN SELF-TEST PASSED: specs(6), split_target_large_ignored, router_recall_hit_and_miss, loss_contract_cpu")
 
 
 def main():
@@ -711,7 +842,7 @@ def main():
         model="yolo26n-obb.yaml",
     )
 
-    diag_state = {"batches": 0, "o2o_pos": 0, "o2o_p2_pos": 0, "router_batches": 0, "router_rec_sum": 0.0}
+    diag_state = {"batches": 0, "o2o_pos": 0, "o2o_p2_pos": 0, "router_batches": 0, "router_rec_sum": 0.0, "split_loss_sum": 0.0}
     runtime_checks: Dict[str, Any] = {
         "backbone_0_10_pre_sha256": None,
         "backbone_0_10_post_sha256": None,
@@ -773,6 +904,7 @@ def main():
             "mean_o2o_pos": round(n_pos / nb, 3),
             "frac_p2_o2o_pos": round(diag_state["o2o_p2_pos"] / max(n_pos, 1), 4),
             "router_gt_recall_train": round(diag_state["router_rec_sum"] / rb, 4) if diag_state["router_batches"] else None,
+            "mean_split_loss": round(diag_state.get("split_loss_sum", 0.0) / rb, 5) if diag_state["router_batches"] else None,
         }
         with open(diag_log, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")

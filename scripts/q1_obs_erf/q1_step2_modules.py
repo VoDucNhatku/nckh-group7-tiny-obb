@@ -26,6 +26,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    from ultralytics.nn.modules.head import Detect as _UltraDetect
+except ImportError:
+    _UltraDetect = nn.Module
+
 
 def _xywhr_to_corners_cpu_or_gpu(boxes: torch.Tensor) -> torch.Tensor:
     """Convert `(..., 5)` xywhr boxes to `(..., 4, 2)` corners without importing external helpers if missing."""
@@ -110,45 +115,49 @@ def _conv_bn_silu(c_in: int, c_out: int, k: int = 3, s: int = 1, p: int = 1) -> 
     )
 
 
-def _make_obb_branch_output(
-    feat_dict: Dict[str, Any],
+def _make_obb_single_branch_output(
+    branch_dict: Dict[str, Any],
     base_head: nn.Module,
     end2end: bool,
     nc: int,
     max_det: int,
+    export: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
-    """Decode custom Step-2 prediction dicts for eval/predict identically to Ultralytics OBB26."""
-    branch_name = "one2one" if end2end else "one2many"
-    d = feat_dict[branch_name]
-    anchors = d["custom_anchors"]  # (B, N_tot, 2)
-    strides = d["custom_strides"]  # (N_tot, 1)
+    """Decode a single Step-2 prediction branch for eval/predict identically to Ultralytics OBB26."""
+    anchors = branch_dict["custom_anchors"]  # (B, N_tot, 2)
+    strides = branch_dict["custom_strides"]  # (N_tot, 1)
 
-    p_box = d["boxes"].permute(0, 2, 1)  # (B, N_tot, 4)
-    p_ang = d["angle"].permute(0, 2, 1)  # (B, N_tot, 1)
-    p_cls = d["scores"].sigmoid()  # (B, nc, N_tot)
+    p_box = branch_dict["boxes"].permute(0, 2, 1)  # (B, N_tot, 4)
+    p_ang = branch_dict["angle"].permute(0, 2, 1)  # (B, N_tot, 1)
+    p_cls = branch_dict["scores"].sigmoid()  # (B, nc, N_tot)
 
     xywh_grid = decode_obb_dist_fallback(p_box, p_ang, anchors)  # (B, N_tot, 4)
     xywh_px = (xywh_grid * strides.view(1, -1, 1)).permute(0, 2, 1)  # (B, 4, N_tot)
-    ang_ch = p_ang.permute(0, 2, 1)  # (B, 1, N_tot)
+    ang_ch = branch_dict["angle"]  # (B, 1, N_tot)
     decoded = torch.cat([xywh_px, p_cls, ang_ch], dim=1)  # (B, 4 + nc + 1, N_tot)
 
     if end2end:
         if hasattr(base_head, "postprocess"):
-            y = base_head.postprocess(decoded)
+            y = base_head.postprocess(decoded.permute(0, 2, 1).contiguous())
         else:
-            # Pure fallback top-k postprocess matching (B, max_det, 7): [cx, cy, w, h, conf, cls, angle]
+            # Exact fallback top-k matching Detect.postprocess / Detect.get_topk_index -> (B, k, 7)
             b_sz, _, n_anc = decoded.shape
             k = min(max_det, n_anc)
             sc_m = p_cls.permute(0, 2, 1)  # (B, N_tot, nc)
-            cls_conf, cls_id = sc_m.max(dim=-1)  # (B, N_tot)
-            top_conf, top_idx = torch.topk(cls_conf, k=k, dim=1)
             b_idx = torch.arange(b_sz, device=decoded.device)[:, None]
-            top_xywh = xywh_px.permute(0, 2, 1)[b_idx, top_idx]
-            top_cls = cls_id[b_idx, top_idx].to(decoded.dtype).unsqueeze(-1)
-            top_ang = ang_ch.permute(0, 2, 1)[b_idx, top_idx]
+            if getattr(base_head, "agnostic_nms", False):
+                cls_conf, cls_id = sc_m.max(dim=-1)
+                top_conf, anc_idx = torch.topk(cls_conf, k=k, dim=1)
+                top_cls = cls_id[b_idx, anc_idx].to(decoded.dtype).unsqueeze(-1)
+            else:
+                top_conf, flat_idx = torch.topk(sc_m.flatten(1), k=k, dim=1)
+                top_cls = (flat_idx % nc).to(decoded.dtype).unsqueeze(-1)
+                anc_idx = torch.div(flat_idx, nc, rounding_mode="floor")
+            top_xywh = xywh_px.permute(0, 2, 1)[b_idx, anc_idx]
+            top_ang = ang_ch.permute(0, 2, 1)[b_idx, anc_idx]
             y = torch.cat([top_xywh, top_conf.unsqueeze(-1), top_cls, top_ang], dim=-1)
-        return y, feat_dict
-    return decoded, d
+        return y if export else (y, branch_dict)
+    return decoded if export else (decoded, branch_dict)
 
 
 def _concat_branch_dicts(sparse_d: Dict[str, torch.Tensor], p35_d: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
@@ -175,14 +184,14 @@ def _compute_p35_anchors_and_strides(feats_3: List[torch.Tensor], stride_3: torc
     return torch.cat(pts_list, dim=0), torch.cat(str_list, dim=0)
 
 
-class P2FeatOBB26(nn.Module):
+class P2FeatOBB26(_UltraDetect):
     """P2->P3 PixelUnshuffle residual enrichment with unchanged P3-P5 anchors (13,125).
 
     Expects inputs `[b_p2, f_p3, f_p4, f_p5]` from layers `[2, 16, 19, 22]`.
     """
 
     def __init__(self, base_head: nn.Module, c_p2: int, c_p3: int):
-        super().__init__()
+        nn.Module.__init__(self)
         self.base_head = base_head
         self.proj = nn.Sequential(
             _conv_bn_silu(4 * c_p2, c_p3, k=1, s=1, p=0),
@@ -195,9 +204,31 @@ class P2FeatOBB26(nn.Module):
         self.no = int(base_head.no)
         self.nl = int(base_head.nl)
         self.reg_max = int(getattr(base_head, "reg_max", 1))
+        self.cv2 = None
+        self.cv3 = ()
+        self.one2one_cv3 = ()
+        self.anchors = torch.empty(0)
+        self.strides = torch.empty(0)
         self.f = [2, 16, 19, 22]
         self.i = int(getattr(base_head, "i", 23))
         self.type = getattr(base_head, "type", "P2FeatOBB26")
+
+    def _apply(self, fn):
+        nn.Module._apply(self, fn)
+        if isinstance(getattr(self.base_head, "stride", None), torch.Tensor):
+            self.base_head.stride = fn(self.base_head.stride)
+            self.stride = self.base_head.stride
+        if hasattr(self.base_head, "anchors") and isinstance(self.base_head.anchors, torch.Tensor):
+            self.base_head.anchors = fn(self.base_head.anchors)
+            self.anchors = self.base_head.anchors
+        if hasattr(self.base_head, "strides") and isinstance(self.base_head.strides, torch.Tensor):
+            self.base_head.strides = fn(self.base_head.strides)
+            self.strides = self.base_head.strides
+        return self
+
+    @property
+    def one2one_cv2(self):
+        return getattr(self.base_head, "one2one_cv2", None)
 
     @property
     def end2end(self) -> bool:
@@ -223,10 +254,39 @@ class P2FeatOBB26(nn.Module):
     def names(self, v):
         self.base_head.names = v
 
+    @property
+    def agnostic_nms(self) -> bool:
+        return bool(getattr(self.base_head, "agnostic_nms", False))
+
+    @agnostic_nms.setter
+    def agnostic_nms(self, v: bool):
+        self.base_head.agnostic_nms = v
+
+    @property
+    def export(self) -> bool:
+        return bool(getattr(self.base_head, "export", False))
+
+    @export.setter
+    def export(self, v: bool):
+        self.base_head.export = v
+
+    @property
+    def format(self):
+        return getattr(self.base_head, "format", None)
+
+    @format.setter
+    def format(self, v):
+        self.base_head.format = v
+
+    @property
+    def dynamic(self) -> bool:
+        return bool(getattr(self.base_head, "dynamic", False))
+
+    @dynamic.setter
+    def dynamic(self, v: bool):
+        self.base_head.dynamic = v
+
     def fuse(self):
-        if hasattr(self.base_head, "fuse"):
-            # Do not destroy dual head structure if end2end toggle is needed
-            pass
         return self
 
     def forward(self, x: List[torch.Tensor]):
@@ -236,11 +296,11 @@ class P2FeatOBB26(nn.Module):
         return self.base_head([f_p3_enh, f_p4, f_p5])
 
 
-class DenseP2OBB26(nn.Module):
+class DenseP2OBB26(_UltraDetect):
     """Dense 4-scale (P2/4, P3/8, P4/16, P5/32) OBB26 wrapper cloning P3-P5 weights from `base_head`."""
 
     def __init__(self, base_head_4: nn.Module, c_p2: int, c_p3: int):
-        super().__init__()
+        nn.Module.__init__(self)
         self.head4 = base_head_4
         self.lat_p3 = _conv_bn_silu(c_p3, c_p3, k=1, s=1, p=0)
         self.lat_p2 = _conv_bn_silu(c_p2, c_p3, k=1, s=1, p=0)
@@ -253,9 +313,31 @@ class DenseP2OBB26(nn.Module):
         self.no = int(base_head_4.no)
         self.nl = int(base_head_4.nl)
         self.reg_max = int(getattr(base_head_4, "reg_max", 1))
+        self.cv2 = None
+        self.cv3 = ()
+        self.one2one_cv3 = ()
+        self.anchors = torch.empty(0)
+        self.strides = torch.empty(0)
         self.f = [2, 16, 19, 22]
         self.i = int(getattr(base_head_4, "i", 23))
         self.type = getattr(base_head_4, "type", "DenseP2OBB26")
+
+    def _apply(self, fn):
+        nn.Module._apply(self, fn)
+        if isinstance(getattr(self.head4, "stride", None), torch.Tensor):
+            self.head4.stride = fn(self.head4.stride)
+            self.stride = self.head4.stride
+        if hasattr(self.head4, "anchors") and isinstance(self.head4.anchors, torch.Tensor):
+            self.head4.anchors = fn(self.head4.anchors)
+            self.anchors = self.head4.anchors
+        if hasattr(self.head4, "strides") and isinstance(self.head4.strides, torch.Tensor):
+            self.head4.strides = fn(self.head4.strides)
+            self.strides = self.head4.strides
+        return self
+
+    @property
+    def one2one_cv2(self):
+        return getattr(self.head4, "one2one_cv2", None)
 
     @property
     def end2end(self) -> bool:
@@ -280,6 +362,38 @@ class DenseP2OBB26(nn.Module):
     @names.setter
     def names(self, v):
         self.head4.names = v
+
+    @property
+    def agnostic_nms(self) -> bool:
+        return bool(getattr(self.head4, "agnostic_nms", False))
+
+    @agnostic_nms.setter
+    def agnostic_nms(self, v: bool):
+        self.head4.agnostic_nms = v
+
+    @property
+    def export(self) -> bool:
+        return bool(getattr(self.head4, "export", False))
+
+    @export.setter
+    def export(self, v: bool):
+        self.head4.export = v
+
+    @property
+    def format(self):
+        return getattr(self.head4, "format", None)
+
+    @format.setter
+    def format(self, v):
+        self.head4.format = v
+
+    @property
+    def dynamic(self) -> bool:
+        return bool(getattr(self.head4, "dynamic", False))
+
+    @dynamic.setter
+    def dynamic(self, v: bool):
+        self.head4.dynamic = v
 
     def fuse(self):
         return self
@@ -343,7 +457,7 @@ class _SparseBranchTower(nn.Module):
         return {"boxes": bx, "scores": sc, "angle": an}
 
 
-class SplitRoutedOBB26(nn.Module):
+class SplitRoutedOBB26(_UltraDetect):
     """Split-Routed Sparse Stride-4 One-to-One OBB Head (`SRO2O`).
 
     Architecture:
@@ -360,7 +474,7 @@ class SplitRoutedOBB26(nn.Module):
     """
 
     def __init__(self, base_head: nn.Module, c_p2: int, c_p3: int, c_stem: int = 32, top_k_parents: int = 768):
-        super().__init__()
+        nn.Module.__init__(self)
         self.base_head = base_head
         self.c_stem = int(c_stem)
         self.top_k_parents = int(top_k_parents)
@@ -369,6 +483,11 @@ class SplitRoutedOBB26(nn.Module):
         self.nl = int(base_head.nl)
         self.reg_max = int(getattr(base_head, "reg_max", 1))
         self.stride = base_head.stride
+        self.cv2 = None
+        self.cv3 = ()
+        self.one2one_cv3 = ()
+        self.anchors = torch.empty(0)
+        self.strides = torch.empty(0)
         self.f = [2, 16, 19, 22]
         self.i = int(getattr(base_head, "i", 23))
         self.type = getattr(base_head, "type", "SplitRoutedOBB26")
@@ -408,6 +527,23 @@ class SplitRoutedOBB26(nn.Module):
         self.register_buffer("_sub_dy", sub_dy, persistent=False)
         self.register_buffer("_sub_dx", sub_dx, persistent=False)
 
+    def _apply(self, fn):
+        nn.Module._apply(self, fn)
+        if isinstance(getattr(self.base_head, "stride", None), torch.Tensor):
+            self.base_head.stride = fn(self.base_head.stride)
+            self.stride = self.base_head.stride
+        if hasattr(self.base_head, "anchors") and isinstance(self.base_head.anchors, torch.Tensor):
+            self.base_head.anchors = fn(self.base_head.anchors)
+            self.anchors = self.base_head.anchors
+        if hasattr(self.base_head, "strides") and isinstance(self.base_head.strides, torch.Tensor):
+            self.base_head.strides = fn(self.base_head.strides)
+            self.strides = self.base_head.strides
+        return self
+
+    @property
+    def one2one_cv2(self):
+        return getattr(self.base_head, "one2one_cv2", None)
+
     @property
     def end2end(self) -> bool:
         return bool(getattr(self.base_head, "end2end", False))
@@ -432,7 +568,43 @@ class SplitRoutedOBB26(nn.Module):
     def names(self, v):
         self.base_head.names = v
 
+    @property
+    def agnostic_nms(self) -> bool:
+        return bool(getattr(self.base_head, "agnostic_nms", False))
+
+    @agnostic_nms.setter
+    def agnostic_nms(self, v: bool):
+        self.base_head.agnostic_nms = v
+
+    @property
+    def export(self) -> bool:
+        return bool(getattr(self.base_head, "export", False))
+
+    @export.setter
+    def export(self, v: bool):
+        self.base_head.export = v
+
+    @property
+    def format(self):
+        return getattr(self.base_head, "format", None)
+
+    @format.setter
+    def format(self, v):
+        self.base_head.format = v
+
+    @property
+    def dynamic(self) -> bool:
+        return bool(getattr(self.base_head, "dynamic", False))
+
+    @dynamic.setter
+    def dynamic(self, v: bool):
+        self.base_head.dynamic = v
+
     def fuse(self):
+        if self.end2end:
+            self.sparse_o2m = None
+        else:
+            self.sparse_o2o = None
         return self
 
     def gather_4x4_patches(self, feat_p2: torch.Tensor, iy: torch.Tensor, ix: torch.Tensor) -> torch.Tensor:
@@ -470,6 +642,20 @@ class SplitRoutedOBB26(nn.Module):
         finally:
             bh.train(was_tr)
 
+    def _forward_base_single_branch(self, feats_3: List[torch.Tensor], use_o2o: bool) -> Dict[str, torch.Tensor]:
+        """Run the active P3-P5 branch cleanly even after Detect.fuse() deletes the unused branch."""
+        bh = self.base_head
+        if hasattr(bh, "forward_head") and hasattr(bh, "one2one") and hasattr(bh, "one2many"):
+            heads = bh.one2one if use_o2o else bh.one2many
+            if heads.get("box_head") is None:
+                alt = bh.one2many if use_o2o else bh.one2one
+                if alt.get("box_head") is None:
+                    raise RuntimeError("Both one2one and one2many branches on base_head are None")
+                heads = alt
+            return bh.forward_head(feats_3, **heads)
+        raw = self._run_base_raw(feats_3)
+        return raw["one2one" if use_o2o else "one2many"]
+
     def forward(self, x: List[torch.Tensor]):
         b_p2, f_p3, f_p4, f_p5 = x[0], x[1], x[2], x[3]
         b, _, h3, w3 = f_p3.shape
@@ -487,37 +673,55 @@ class SplitRoutedOBB26(nn.Module):
         patches = self.gather_4x4_patches(f_p2_stem, iy, ix)
         feat_2x2 = self.patch_conv(patches)  # (B*k_eff, c_p3, 2, 2)
 
-        # 2. Sparse stride-4 branches (CRITICAL: o2o detaches shared feat_2x2!)
-        sp_o2m = self.sparse_o2m(feat_2x2, b, k_eff)
-        sp_o2o = self.sparse_o2o(feat_2x2.detach(), b, k_eff)
-
         # Sub-cell grid coords in stride-4 units -> (B, 4*k_eff, 2)
         cx_4 = (2.0 * ix.unsqueeze(-1).to(f_p3.dtype) + self._sub_dx.view(1, 1, 4)).reshape(b, 4 * k_eff)
         cy_4 = (2.0 * iy.unsqueeze(-1).to(f_p3.dtype) + self._sub_dy.view(1, 1, 4)).reshape(b, 4 * k_eff)
         anc_sp = torch.stack([cx_4, cy_4], dim=-1)  # (B, 4*k_eff, 2)
         s0 = float(self.base_head.stride[0].item())
         str_sp = torch.full((4 * k_eff, 1), s0 * 0.5, device=f_p3.device, dtype=f_p3.dtype)
-        sp_o2m["anchors"], sp_o2m["strides"] = anc_sp, str_sp
-        sp_o2o["anchors"], sp_o2o["strides"] = anc_sp, str_sp
 
-        # 3. Standard P3-P5 forward from base_head
-        raw_p35 = self._run_base_raw([f_p3, f_p4, f_p5])
-        anc_35, str_35 = _compute_p35_anchors_and_strides(raw_p35["one2many"]["feats"], self.base_head.stride)
+        anc_35, str_35 = _compute_p35_anchors_and_strides([f_p3, f_p4, f_p5], self.base_head.stride)
         anc_35_b = anc_35.unsqueeze(0).expand(b, -1, -1)
-        for br in ("one2many", "one2one"):
-            raw_p35[br]["anchors"] = anc_35_b
-            raw_p35[br]["strides"] = str_35
-
-        merged = {
-            "one2many": _concat_branch_dicts(sp_o2m, raw_p35["one2many"]),
-            "one2one": _concat_branch_dicts(sp_o2o, raw_p35["one2one"]),
-        }
-        merged["one2many"]["z_split"] = z_split
-        merged["one2many"]["idx_k"] = idx_k
 
         if self.training:
+            sp_o2m = self.sparse_o2m(feat_2x2, b, k_eff)
+            sp_o2o = self.sparse_o2o(feat_2x2.detach(), b, k_eff)
+            sp_o2m["anchors"], sp_o2m["strides"] = anc_sp, str_sp
+            sp_o2o["anchors"], sp_o2o["strides"] = anc_sp, str_sp
+
+            raw_p35 = self.base_head([f_p3, f_p4, f_p5])
+            for br in ("one2many", "one2one"):
+                raw_p35[br]["anchors"] = anc_35_b
+                raw_p35[br]["strides"] = str_35
+
+            merged = {
+                "one2many": _concat_branch_dicts(sp_o2m, raw_p35["one2many"]),
+                "one2one": _concat_branch_dicts(sp_o2o, raw_p35["one2one"]),
+            }
+            merged["one2many"]["z_split"] = z_split
+            merged["one2many"]["idx_k"] = idx_k
             return merged
-        return _make_obb_branch_output(merged, self.base_head, self.end2end, self.nc, self.max_det)
+
+        use_o2o = self.end2end
+        tower = self.sparse_o2o if use_o2o else self.sparse_o2m
+        if tower is None:
+            tower = self.sparse_o2o or self.sparse_o2m
+        if tower is None:
+            raise RuntimeError("Both sparse_o2o and sparse_o2m branches are None")
+        sp = tower(feat_2x2, b, k_eff)
+        sp["anchors"], sp["strides"] = anc_sp, str_sp
+
+        p35 = self._forward_base_single_branch([f_p3, f_p4, f_p5], use_o2o=use_o2o)
+        p35["anchors"], p35["strides"] = anc_35_b, str_35
+        act = _concat_branch_dicts(sp, p35)
+        return _make_obb_single_branch_output(
+            act,
+            self.base_head,
+            use_o2o,
+            self.nc,
+            self.max_det,
+            export=bool(getattr(self, "export", False)),
+        )
 
 
 def register_step2_modules_in_ultralytics():
@@ -534,7 +738,7 @@ def register_step2_modules_in_ultralytics():
 
 
 class _MockBaseOBB26(nn.Module):
-    """Lightweight CPU test double mimicking OBB26 interface for self_test."""
+    """CPU test double mimicking Ultralytics 8.4.174 OBB26 interface (incl. postprocess & fuse)."""
 
     def __init__(self, nc: int = 8, c3: int = 64):
         super().__init__()
@@ -542,9 +746,15 @@ class _MockBaseOBB26(nn.Module):
         self.no = nc + 5
         self.nl = 3
         self.reg_max = 1
-        self.end2end = True
+        self._end2end = True
         self.max_det = 300
-        self.register_buffer("stride", torch.tensor([8.0, 16.0, 32.0]))
+        self.agnostic_nms = False
+        self.export = False
+        self.format = None
+        self.dynamic = False
+        self.stride = torch.tensor([8.0, 16.0, 32.0])
+        self.anchors = torch.empty(0)
+        self.strides = torch.empty(0)
         self.i = 23
         self.cv2 = nn.ModuleList([nn.Conv2d(c3, 4, 1) for _ in range(3)])
         self.cv3 = nn.ModuleList([nn.Conv2d(c3, nc, 1) for _ in range(3)])
@@ -553,23 +763,72 @@ class _MockBaseOBB26(nn.Module):
         self.one2one_cv3 = nn.ModuleList([nn.Conv2d(c3, nc, 1) for _ in range(3)])
         self.one2one_cv4 = nn.ModuleList([nn.Conv2d(c3, 1, 1) for _ in range(3)])
 
-    def forward(self, feats):
-        o2m = {
-            "boxes": torch.cat([m(f).flatten(2) for m, f in zip(self.cv2, feats)], dim=2),
-            "scores": torch.cat([m(f).flatten(2) for m, f in zip(self.cv3, feats)], dim=2),
-            "angle": torch.cat([m(f).flatten(2) for m, f in zip(self.cv4, feats)], dim=2),
+    @property
+    def one2many(self):
+        return {"box_head": self.cv2, "cls_head": self.cv3, "angle_head": self.cv4}
+
+    @property
+    def one2one(self):
+        return {"box_head": self.one2one_cv2, "cls_head": self.one2one_cv3, "angle_head": self.one2one_cv4}
+
+    @property
+    def end2end(self) -> bool:
+        return getattr(self, "one2one_cv2", None) is not None and (getattr(self, "_end2end", False) or self.cv2 is None)
+
+    @end2end.setter
+    def end2end(self, value: bool):
+        self._end2end = value
+
+    def fuse(self):
+        end2end = self.end2end
+        for name in tuple(self._modules):
+            if name.startswith("one2one_"):
+                setattr(self, name[8:] if end2end else name, None)
+        return self
+
+    def postprocess(self, preds: torch.Tensor) -> torch.Tensor:
+        # Strict Detect.postprocess contract: (B, num_anchors, 4 + nc + 1) -> (B, min(max_det, num_anchors), 7)
+        assert preds.ndim == 3 and preds.shape[-1] == 4 + self.nc + 1, (
+            f"Expected (B, N, {4 + self.nc + 1}), got {preds.shape}"
+        )
+        boxes, scores, angle = preds.split((4, self.nc, 1), dim=-1)
+        b_sz, n_anc, _ = scores.shape
+        k = min(self.max_det, n_anc)
+        top_conf, flat_idx = torch.topk(scores.flatten(1), k=k, dim=1)
+        anc_idx = torch.div(flat_idx, self.nc, rounding_mode="floor")
+        cls_id = (flat_idx % self.nc).to(preds.dtype).unsqueeze(-1)
+        b_idx = torch.arange(b_sz, device=preds.device)[:, None]
+        return torch.cat([boxes[b_idx, anc_idx], top_conf.unsqueeze(-1), cls_id, angle[b_idx, anc_idx]], dim=-1)
+
+    def forward_head(self, feats, box_head=None, cls_head=None, angle_head=None):
+        if box_head is None or cls_head is None or angle_head is None:
+            return {}
+        return {
+            "boxes": torch.cat([m(f).flatten(2) for m, f in zip(box_head, feats)], dim=2),
+            "scores": torch.cat([m(f).flatten(2) for m, f in zip(cls_head, feats)], dim=2),
+            "angle": torch.cat([m(f).flatten(2) for m, f in zip(angle_head, feats)], dim=2),
             "feats": feats,
         }
+
+    def forward(self, feats):
+        o2m = self.forward_head(feats, **self.one2many)
         df = [f.detach() for f in feats]
-        o2o = {
-            "boxes": torch.cat([m(f).flatten(2) for m, f in zip(self.one2one_cv2, df)], dim=2),
-            "scores": torch.cat([m(f).flatten(2) for m, f in zip(self.one2one_cv3, df)], dim=2),
-            "angle": torch.cat([m(f).flatten(2) for m, f in zip(self.one2one_cv4, df)], dim=2),
-            "feats": df,
-        }
+        o2o = self.forward_head(df, **self.one2one)
+        preds = {"one2many": o2m, "one2one": o2o}
         if self.training:
-            return {"one2many": o2m, "one2one": o2o}
-        return torch.zeros((feats[0].shape[0], 10, 7), dtype=feats[0].dtype), {"one2many": o2m, "one2one": o2o}
+            return preds
+        act = o2o if self.end2end else o2m
+        n_tot = act["boxes"].shape[2]
+        y_dec = torch.cat(
+            [
+                torch.zeros((feats[0].shape[0], 4, n_tot), dtype=feats[0].dtype, device=feats[0].device),
+                act["scores"].sigmoid(),
+                act["angle"],
+            ],
+            dim=1,
+        )
+        y = self.postprocess(y_dec.permute(0, 2, 1)) if self.end2end else y_dec
+        return (y, preds)
 
 
 def self_test():
@@ -628,21 +887,46 @@ def self_test():
     o2o_sp_grad = sum(float(p.grad.abs().sum().item()) for p in sro.sparse_o2o.parameters() if p.grad is not None)
     assert o2o_sp_grad > 0.0, "sparse_o2o got zero gradient!"
 
-    # 4. Pickle round-trip + eval dual-head shape checks across all 3 wrappers
+    # 4. Pickle round-trip + eval e2e/nms + Detect.fuse() + _apply dtype propagation across all 3 wrappers
     p2f = P2FeatOBB26(copy.deepcopy(base), c_p2=c2, c_p3=c3)
     h4 = clone_obb26_to_4scale(base, c_p3=c3)
     dp2 = DenseP2OBB26(h4, c_p2=c2, c_p3=c3)
-    for mod in (p2f, dp2, sro):
+    n_p35 = h3 * w3 + (h3 // 2) * (w3 // 2) + (h3 // 4) * (w3 // 4)
+    n_sro = 4 * 16 + n_p35
+    for idx, mod in enumerate((p2f, dp2, sro)):
         mod.zero_grad(set_to_none=True)
-        raw_bytes = pickle.dumps(mod)
-        reloaded = pickle.loads(raw_bytes)
+        reloaded = pickle.loads(pickle.dumps(mod))
         reloaded.eval()
-        out_ev = reloaded([bp2.detach(), fp3.detach(), fp4.detach(), fp5.detach()])
-        assert isinstance(out_ev, tuple) and len(out_ev) == 2
+        for e2e_mode in (True, False):
+            reloaded.end2end = e2e_mode
+            assert reloaded.end2end is e2e_mode
+            out_ev = reloaded([bp2.detach(), fp3.detach(), fp4.detach(), fp5.detach()])
+            assert isinstance(out_ev, tuple) and len(out_ev) == 2
+            if idx == 2:
+                exp_shape = (b, min(reloaded.max_det, n_sro), 7) if e2e_mode else (b, 4 + 8 + 1, n_sro)
+                assert out_ev[0].shape == exp_shape, f"SRO2O e2e={e2e_mode} shape {out_ev[0].shape} != {exp_shape}"
+
+        # Simulate BaseModel.fuse() hitting both child base_head/head4 AND wrapper
+        for e2e_mode in (True, False):
+            fused = copy.deepcopy(reloaded).eval()
+            fused.end2end = e2e_mode
+            for m in fused.modules():
+                if hasattr(m, "fuse") and m is not fused:
+                    m.fuse()
+            fused.fuse()
+            out_f = fused([bp2.detach(), fp3.detach(), fp4.detach(), fp5.detach()])
+            assert isinstance(out_f, tuple) and len(out_f) == 2
+            if idx == 2:
+                exp_shape = (b, min(fused.max_det, n_sro), 7) if e2e_mode else (b, 4 + 8 + 1, n_sro)
+                assert out_f[0].shape == exp_shape, f"Fused SRO2O e2e={e2e_mode} shape {out_f[0].shape} != {exp_shape}"
+
+        # Simulate BaseModel._apply(half) propagating dtype to inner.stride & self.stride
+        half_m = copy.deepcopy(mod).eval().half()
+        assert half_m.stride.dtype == torch.float16
 
     print(
         f"Q1_STEP2_MODULES SELF-TEST PASSED: patch_dense_max_err={max_eq_err:.2e}, "
-        f"rbox_3d_bit_exact=True, o2o_detach_isolated=True, pickle_roundtrip=3/3"
+        f"rbox_3d_bit_exact=True, o2o_detach_isolated=True, pickle+fuse+e2e/nms=3/3"
     )
 
 
