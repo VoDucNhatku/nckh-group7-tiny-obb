@@ -571,11 +571,22 @@ def smoke_cuda(args):
         ca.remove_patch()
         torch.cuda.empty_cache()
 
-    # Build a 2-image mini-val directory for live save -> reload -> predict_and_eval smoke check
-    val_imgs = sorted(Path(args.val_images).glob("*.png"))[:2]
-    assert len(val_imgs) == 2, f"Need >=2 val PNGs under {args.val_images}"
+    # Build a matched 2-image/2-label mini-val directory for live save -> reload -> predict_and_eval smoke check
     xv = ad.xview_stems()
     exclude = xv["trainval"] | xv["test"]
+    val_lbl_root = Path(args.val_labels)
+    cands_nonempty = [
+        vp for vp in sorted(Path(args.val_images).glob("*.png"))
+        if vp.stem not in exclude and (val_lbl_root / f"{vp.stem}.txt").is_file() and (val_lbl_root / f"{vp.stem}.txt").stat().st_size > 0
+    ]
+    if len(cands_nonempty) >= 2:
+        val_imgs = cands_nonempty[:2]
+    else:
+        val_imgs = [
+            vp for vp in sorted(Path(args.val_images).glob("*.png"))
+            if vp.stem not in exclude and (val_lbl_root / f"{vp.stem}.txt").is_file()
+        ][:2]
+    assert len(val_imgs) == 2, f"Need >=2 matched val PNG+TXT pairs under {args.val_images} & {val_lbl_root}"
 
     smoke_arms = [x.strip() for x in args.smoke_arms.split(",") if x.strip()]
     for arm in smoke_arms:
@@ -632,13 +643,16 @@ def smoke_cuda(args):
                 crit.update()
             assert abs(crit.o2m - 0.1) < 1e-6 and abs(crit.o2o - 0.9) < 1e-6, f"Bad E2ELoss decay on {arm}: {crit.o2m}, {crit.o2o}"
 
-            # Save -> fresh YOLO(ckpt) reload -> e2e toggle + predict_and_eval on 2-image mini-val
+            # Save -> fresh YOLO(ckpt) reload -> e2e toggle + predict_and_eval on 2-image/2-label mini-val
             with tempfile.TemporaryDirectory() as td:
                 td_p = Path(td)
                 mini_img = td_p / "imgs"
+                mini_lbl = td_p / "lbls"
                 mini_img.mkdir()
+                mini_lbl.mkdir()
                 for vp in val_imgs:
                     shutil.copy2(vp, mini_img / vp.name)
+                    shutil.copy2(val_lbl_root / f"{vp.stem}.txt", mini_lbl / f"{vp.stem}.txt")
                 ckpt_p = td_p / "smoke.pt"
                 torch.save({"model": net.eval().cpu().half(), "train_args": vars(cfg_a)}, ckpt_p)
 
@@ -672,7 +686,7 @@ def smoke_cuda(args):
                         out_j = td_p / f"out_{head_name}.json"
                         st = cp.predict_and_eval(
                             ckpt_p,
-                            Path(args.val_labels),
+                            mini_lbl,
                             mini_img,
                             out_j,
                             head=head_name,
