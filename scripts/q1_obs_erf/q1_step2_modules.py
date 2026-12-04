@@ -451,9 +451,9 @@ class _SparseBranchTower(nn.Module):
     def forward(self, feat_2x2: torch.Tensor, batch_sz: int, k_sel: int) -> Dict[str, torch.Tensor]:
         b = batch_sz
         n_tok = 4 * k_sel
-        bx = self.pred_box(self.stem_box(feat_2x2)).view(b, k_sel, 4, 4).permute(0, 2, 1, 3).reshape(b, 4, n_tok)
-        sc = self.pred_cls(self.stem_cls(feat_2x2)).view(b, k_sel, -1, 4).permute(0, 2, 1, 3).reshape(b, -1, n_tok)
-        an = self.pred_ang(self.stem_ang(feat_2x2)).view(b, k_sel, 1, 4).permute(0, 2, 1, 3).reshape(b, 1, n_tok)
+        bx = self.pred_box(self.stem_box(feat_2x2)).contiguous().view(b, k_sel, 4, 4).permute(0, 2, 1, 3).reshape(b, 4, n_tok)
+        sc = self.pred_cls(self.stem_cls(feat_2x2)).contiguous().view(b, k_sel, -1, 4).permute(0, 2, 1, 3).reshape(b, -1, n_tok)
+        an = self.pred_ang(self.stem_ang(feat_2x2)).contiguous().view(b, k_sel, 1, 4).permute(0, 2, 1, 3).reshape(b, 1, n_tok)
         return {"boxes": bx, "scores": sc, "angle": an}
 
 
@@ -683,13 +683,20 @@ class SplitRoutedOBB26(_UltraDetect):
         anc_35, str_35 = _compute_p35_anchors_and_strides([f_p3, f_p4, f_p5], self.base_head.stride)
         anc_35_b = anc_35.unsqueeze(0).expand(b, -1, -1)
 
-        if self.training:
+        is_fused_single = (
+            self.sparse_o2m is None
+            or self.sparse_o2o is None
+            or getattr(self.base_head, "cv2", ()) is None
+            or getattr(self.base_head, "one2one_cv2", ()) is None
+        )
+
+        if self.training or not is_fused_single:
             sp_o2m = self.sparse_o2m(feat_2x2, b, k_eff)
-            sp_o2o = self.sparse_o2o(feat_2x2.detach(), b, k_eff)
+            sp_o2o = self.sparse_o2o(feat_2x2.detach() if self.training else feat_2x2, b, k_eff)
             sp_o2m["anchors"], sp_o2m["strides"] = anc_sp, str_sp
             sp_o2o["anchors"], sp_o2o["strides"] = anc_sp, str_sp
 
-            raw_p35 = self.base_head([f_p3, f_p4, f_p5])
+            raw_p35 = self._run_base_raw([f_p3, f_p4, f_p5])
             for br in ("one2many", "one2one"):
                 raw_p35[br]["anchors"] = anc_35_b
                 raw_p35[br]["strides"] = str_35
@@ -700,7 +707,20 @@ class SplitRoutedOBB26(_UltraDetect):
             }
             merged["one2many"]["z_split"] = z_split
             merged["one2many"]["idx_k"] = idx_k
-            return merged
+            if self.training:
+                return merged
+            use_o2o = self.end2end
+            act = merged["one2one" if use_o2o else "one2many"]
+            is_export = bool(getattr(self, "export", False))
+            out_single = _make_obb_single_branch_output(
+                act,
+                self.base_head,
+                use_o2o,
+                self.nc,
+                self.max_det,
+                export=is_export,
+            )
+            return out_single if is_export else (out_single[0], merged)
 
         use_o2o = self.end2end
         tower = self.sparse_o2o if use_o2o else self.sparse_o2m
@@ -905,6 +925,10 @@ def self_test():
             if idx == 2:
                 exp_shape = (b, min(reloaded.max_det, n_sro), 7) if e2e_mode else (b, 4 + 8 + 1, n_sro)
                 assert out_ev[0].shape == exp_shape, f"SRO2O e2e={e2e_mode} shape {out_ev[0].shape} != {exp_shape}"
+                assert isinstance(out_ev[1], dict) and "one2many" in out_ev[1] and "one2one" in out_ev[1], (
+                    "Unfused eval SRO2O must preserve dual-branch dict with z_split for OBBValidator.loss"
+                )
+                assert "z_split" in out_ev[1]["one2many"]
 
         # Simulate BaseModel.fuse() hitting both child base_head/head4 AND wrapper
         for e2e_mode in (True, False):
@@ -919,6 +943,7 @@ def self_test():
             if idx == 2:
                 exp_shape = (b, min(fused.max_det, n_sro), 7) if e2e_mode else (b, 4 + 8 + 1, n_sro)
                 assert out_f[0].shape == exp_shape, f"Fused SRO2O e2e={e2e_mode} shape {out_f[0].shape} != {exp_shape}"
+                assert isinstance(out_f[1], dict) and "boxes" in out_f[1]
 
         # Simulate BaseModel._apply(half) propagating dtype to inner.stride & self.stride
         half_m = copy.deepcopy(mod).eval().half()

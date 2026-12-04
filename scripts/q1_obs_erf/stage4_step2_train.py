@@ -18,6 +18,7 @@ Evaluation uses `val` ONLY (`exclude xView`, never touches `test`).
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import inspect
 import json
@@ -179,6 +180,23 @@ def install_step2_assigner_patch():
 
     def restore():
         RotatedTaskAlignedAssigner.select_candidates_in_gts = orig_fn
+
+    return restore
+
+
+def install_step2_criterion_patch(step2_e2e_cls, lambda_split: float, diag_state: Optional[dict]):
+    """Patch OBBModel.init_criterion at class level so ModelEMA/checkpoint serialization holds zero lambdas."""
+    from ultralytics.nn.tasks import OBBModel
+
+    orig_init = OBBModel.init_criterion
+
+    def patched_init_criterion(self):
+        return step2_e2e_cls(self, lambda_split=lambda_split, diag_state=diag_state)
+
+    OBBModel.init_criterion = patched_init_criterion
+
+    def restore():
+        OBBModel.init_criterion = orig_init
 
     return restore
 
@@ -396,20 +414,17 @@ def attach_step2_architecture(model: nn.Module, arm: str, spec: Dict[str, Any]):
 
 
 def measure_model_cost(model: nn.Module, imgsz: int) -> Dict[str, Any]:
-    """Measure parameter count & GFLOPs (e2e deployed mode) using Ultralytics/thop or fallback."""
+    """Measure parameter count & deployed fused GFLOPs (e2e mode) safely on a CPU deepcopy."""
     n_params = sum(p.numel() for p in model.parameters())
     gflops = None
     try:
         from ultralytics.utils.torch_utils import get_flops
 
-        was_tr = model.training
-        head = model.model[-1]
-        was_e2e = getattr(head, "end2end", True)
-        model.eval()
-        head.end2end = True
-        gflops = float(get_flops(model, imgsz=imgsz))
-        head.end2end = was_e2e
-        model.train(was_tr)
+        m_eval = copy.deepcopy(model).cpu().float().to(memory_format=torch.contiguous_format).eval()
+        m_eval.end2end = True
+        if hasattr(m_eval, "fuse"):
+            m_eval.fuse(verbose=False)
+        gflops = float(get_flops(m_eval, imgsz=imgsz))
     except Exception:
         gflops = None
     return {"n_params": int(n_params), "gflops_e2e": gflops}
@@ -464,17 +479,23 @@ def smoke_cuda(args):
     from ultralytics.data.build import build_dataloader
     from ultralytics.data.dataset import YOLODataset
     from ultralytics.data.utils import check_det_dataset
+    from ultralytics.nn.tasks import OBBModel
     from ultralytics.utils import DEFAULT_CFG
     from ultralytics.utils.loss import v8OBBLoss
     from ultralytics.utils.tal import make_anchors
+    from ultralytics.utils.torch_utils import ModelEMA
 
     register_step2_modules_in_ultralytics()
     assert ultralytics.__version__ == "8.4.174", f"Expected ultralytics==8.4.174, got {ultralytics.__version__}"
     assert torch.cuda.is_available(), "CUDA GPU required for --smoke-cuda"
 
     Step2OBBLoss, Step2E2ELoss = _build_step2_loss_classes()
+    coco_src = YOLO("yolo26n.pt")
 
     data_dict = check_det_dataset(str(args.data))
+    nc_ds = int(data_dict["nc"])
+    names_ds = dict(data_dict["names"])
+    assert nc_ds == 8, f"Expected AI-TOD-R nc==8, got {nc_ds}"
     cfg800 = get_cfg(DEFAULT_CFG, overrides=dict(task="obb", imgsz=800, rect=False, cache=False, mosaic=0.0))
     ds800 = YOLODataset(
         img_path=data_dict["train"], imgsz=800, batch_size=2, augment=False,
@@ -482,14 +503,17 @@ def smoke_cuda(args):
     )
     batch800 = next(iter(build_dataloader(ds800, batch=2, workers=0, shuffle=False)))
 
-    # Parity gate: Step2OBBLoss (explicit 3D custom_anchors) vs upstream v8OBBLoss on C0
+    # Parity gate: Step2OBBLoss (explicit 3D custom_anchors) vs upstream v8OBBLoss on C0 (nc=8)
     ca.apply_arm("A2")
     restore_sel = install_step2_assigner_patch()
     prev_det = torch.backends.cudnn.deterministic
     prev_bench = torch.backends.cudnn.benchmark
     try:
         seed_everything_before_init(29)
-        y_ref = YOLO("yolo26n-obb.yaml").load("yolo26n.pt").model.cuda().train()
+        y_ref = OBBModel("yolo26n-obb.yaml", ch=3, nc=nc_ds, verbose=False)
+        y_ref.names = names_ds
+        y_ref.load(coco_src.model, verbose=False)
+        y_ref = y_ref.cuda().train()
         y_ref.args = cfg800
         for p in y_ref.parameters():
             p.requires_grad_(True)
@@ -600,12 +624,14 @@ def smoke_cuda(args):
         b_a = next(iter(build_dataloader(ds_a, batch=2, workers=0, shuffle=False)))
 
         seed_everything_before_init(29)
-        yolo = YOLO("yolo26n-obb.yaml").load("yolo26n.pt")
-        net = yolo.model
+        net = OBBModel("yolo26n-obb.yaml", ch=3, nc=nc_ds, verbose=False)
+        net.names = names_ds
+        net.load(coco_src.model, verbose=False)
+        assert int(net.nc) == 8 and int(net.model[-1].nc) == 8, f"Expected nc=8, got {net.nc}/{net.model[-1].nc}"
         bb_sha = hash_backbone_0_to_10(net)
         attach_step2_architecture(net, arm, spec)
         assert hash_backbone_0_to_10(net) == bb_sha, f"attach altered backbone[0..10] init on {arm}!"
-        net = net.cuda().train()
+        net = net.cuda().to(memory_format=torch.channels_last).train()
         net.args = cfg_a
         for p in net.parameters():
             p.requires_grad_(True)
@@ -614,36 +640,49 @@ def smoke_cuda(args):
         ca.apply_arm("A2")
         restore_sel = install_step2_assigner_patch()
         diag_st = {"batches": 0, "o2o_pos": 0, "o2o_p2_pos": 0, "router_batches": 0, "router_rec_sum": 0.0, "split_loss_sum": 0.0}
+        restore_crit = install_step2_criterion_patch(Step2E2ELoss, spec["lambda_split"], diag_st)
         try:
             opt = torch.optim.SGD([p for p in net.parameters() if p.requires_grad], lr=1e-4)
+            ema = ModelEMA(net)
             opt.zero_grad(set_to_none=True)
-            crit = Step2E2ELoss(net, lambda_split=spec["lambda_split"], diag_state=diag_st)
-            im_a = b_a["img"].cuda().float() / 255.0
+            im_a = (b_a["img"].cuda().float() / 255.0).to(memory_format=torch.channels_last)
+            b_a_proc = {"img": im_a, "batch_idx": b_a["batch_idx"], "cls": b_a["cls"], "bboxes": b_a["bboxes"]}
             with torch.amp.autocast("cuda", enabled=True):
-                preds = net(im_a)
-                loss, loss_items = crit(preds, b_a)
+                loss, loss_items = net(b_a_proc)
             assert isinstance(loss_items, dict) and loss.ndim == 1, f"Bad loss tuple on {arm}: {loss.shape}, {type(loss_items)}"
             assert torch.isfinite(loss).all(), f"Non-finite loss on {arm}"
             loss.sum().backward()
             opt.step()
+            ema.update(net)
+
+            # Check unfused EMA validator forward + net.loss (mirrors final_epoch self.validate())
+            ema.ema.eval()
+            with torch.no_grad(), torch.amp.autocast("cuda", enabled=True):
+                preds_val = ema.ema(im_a)
+                _, val_loss_items = net.loss(b_a_proc, preds_val)
+            assert set(val_loss_items.keys()) == set(loss_items.keys()), (
+                f"Validator loss keys mismatch on {arm}: {val_loss_items.keys()} vs {loss_items.keys()}"
+            )
 
             # Check 0-GT empty tile safety + E2ELoss.update() decay schedule across 24 epochs
             opt.zero_grad(set_to_none=True)
             b_empty = {
-                "img": b_a["img"],
+                "img": im_a,
                 "batch_idx": torch.zeros((0,), dtype=b_a["batch_idx"].dtype),
                 "cls": torch.zeros((0, 1), dtype=b_a["cls"].dtype),
                 "bboxes": torch.zeros((0, 5), dtype=b_a["bboxes"].dtype),
             }
             with torch.amp.autocast("cuda", enabled=True):
-                l_emp, _ = crit(net(im_a), b_empty)
+                l_emp, _ = net(b_empty)
             assert torch.isfinite(l_emp).all(), f"Non-finite 0-GT loss on {arm}"
             l_emp.sum().backward()
             for _ in range(23):
-                crit.update()
-            assert abs(crit.o2m - 0.1) < 1e-6 and abs(crit.o2o - 0.9) < 1e-6, f"Bad E2ELoss decay on {arm}: {crit.o2m}, {crit.o2o}"
+                net.criterion.update()
+            assert abs(net.criterion.o2m - 0.1) < 1e-6 and abs(net.criterion.o2o - 0.9) < 1e-6, (
+                f"Bad E2ELoss decay on {arm}: {net.criterion.o2m}, {net.criterion.o2o}"
+            )
 
-            # Save -> fresh YOLO(ckpt) reload -> e2e toggle + predict_and_eval on 2-image/2-label mini-val
+            # Mirror BaseTrainer.save_model() EMA serialization, restore training patches, then eval via YOLO & cp
             with tempfile.TemporaryDirectory() as td:
                 td_p = Path(td)
                 mini_img = td_p / "imgs"
@@ -654,7 +693,17 @@ def smoke_cuda(args):
                     shutil.copy2(vp, mini_img / vp.name)
                     shutil.copy2(val_lbl_root / f"{vp.stem}.txt", mini_lbl / f"{vp.stem}.txt")
                 ckpt_p = td_p / "smoke.pt"
-                torch.save({"model": net.eval().cpu().half(), "train_args": vars(cfg_a)}, ckpt_p)
+                ema_snap = copy.deepcopy(ema.ema).half().to(memory_format=torch.contiguous_format)
+                if hasattr(ema_snap, "criterion"):
+                    ema_snap.criterion = None
+                torch.save({"epoch": 0, "model": None, "ema": ema_snap, "updates": ema.updates, "train_args": vars(cfg_a)}, ckpt_p)
+
+                # Unpatch before inference reload check so ckpt unpickling/inference uses pure deployed code
+                restore_crit()
+                restore_crit = lambda: None
+                restore_sel()
+                restore_sel = lambda: None
+                ca.remove_patch()
 
                 y_chk = YOLO(str(ckpt_p))
                 y_chk.model.end2end = False
@@ -700,6 +749,7 @@ def smoke_cuda(args):
                     if hasattr(cp, "EVAL"):
                         cp.EVAL["imgsz"] = orig_eval_sz
         finally:
+            restore_crit()
             restore_sel()
             ca.remove_patch()
             torch.cuda.empty_cache()
@@ -925,14 +975,15 @@ def main():
     if diag_log.exists():
         diag_log.unlink()
 
+    from ultralytics import YOLO
+
+    coco_src_shared = YOLO("yolo26n.pt")
+
     class Step2OBBTrainer(OBBTrainer):
         def get_model(self, cfg=None, weights=None, verbose=True):
             seed_everything_before_init(a.seed)
-            from ultralytics import YOLO
-
-            coco_src = YOLO("yolo26n.pt")  # ensures automatic download/cache on Colab
             model = super().get_model(cfg=cfg, weights=None, verbose=verbose)
-            model.load(coco_src.model)
+            model.load(coco_src_shared.model)
             bb_pre = hash_backbone_0_to_10(model)
             attach_step2_architecture(model, a.arm, spec)
             bb_post = hash_backbone_0_to_10(model)
@@ -941,10 +992,6 @@ def main():
             runtime_checks["backbone_0_10_post_sha256"] = bb_post
             cost = measure_model_cost(model, imgsz=spec["imgsz"])
             runtime_checks.update(cost)
-            model.init_criterion = types.MethodType(
-                lambda m: Step2E2ELoss(m, lambda_split=spec["lambda_split"], diag_state=diag_state),
-                model,
-            )
             return model
 
     def on_train_start(trainer):
@@ -996,6 +1043,7 @@ def main():
 
     ca.apply_arm("A2")
     restore_sel = install_step2_assigner_patch()
+    restore_crit = install_step2_criterion_patch(Step2E2ELoss, spec["lambda_split"], diag_state)
     trainer = Step2OBBTrainer(overrides=recipe)
     trainer.add_callback("on_train_start", on_train_start)
     trainer.add_callback("on_train_epoch_end", on_ep_end)
@@ -1004,6 +1052,7 @@ def main():
         trainer.train()
         train_sec = time.monotonic() - t0
     finally:
+        restore_crit()
         restore_sel()
         ca.remove_patch()
 
