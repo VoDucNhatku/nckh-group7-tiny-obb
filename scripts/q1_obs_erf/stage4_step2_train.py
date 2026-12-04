@@ -511,6 +511,7 @@ def smoke_cuda(args):
     try:
         seed_everything_before_init(29)
         y_ref = OBBModel("yolo26n-obb.yaml", ch=3, nc=nc_ds, verbose=False)
+        y_ref.nc = nc_ds
         y_ref.names = names_ds
         y_ref.load(coco_src.model, verbose=False)
         y_ref = y_ref.cuda().train()
@@ -625,6 +626,7 @@ def smoke_cuda(args):
 
         seed_everything_before_init(29)
         net = OBBModel("yolo26n-obb.yaml", ch=3, nc=nc_ds, verbose=False)
+        net.nc = nc_ds
         net.names = names_ds
         net.load(coco_src.model, verbose=False)
         assert int(net.nc) == 8 and int(net.model[-1].nc) == 8, f"Expected nc=8, got {net.nc}/{net.model[-1].nc}"
@@ -693,6 +695,7 @@ def smoke_cuda(args):
                     shutil.copy2(vp, mini_img / vp.name)
                     shutil.copy2(val_lbl_root / f"{vp.stem}.txt", mini_lbl / f"{vp.stem}.txt")
                 ckpt_p = td_p / "smoke.pt"
+                ema.update_attr(net, include=["yaml", "nc", "args", "names", "stride"])
                 ema_snap = copy.deepcopy(ema.ema).half().to(memory_format=torch.contiguous_format)
                 if hasattr(ema_snap, "criterion"):
                     ema_snap.criterion = None
