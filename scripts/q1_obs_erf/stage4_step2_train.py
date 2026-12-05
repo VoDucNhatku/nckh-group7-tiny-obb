@@ -53,6 +53,7 @@ from q1_step2_modules import (
 
 ALL_STEP2_ARMS = (
     "C0",
+    "C0_std_aug",
     "P2_feat",
     "Dense_P2",
     "C0_hires1120",
@@ -63,12 +64,29 @@ ALL_STEP2_ARMS = (
 
 def get_step2_spec(arm: str) -> Dict[str, Any]:
     specs = {
-        "C0":           {"arch": "c0",       "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "n_anchors": 13125},
-        "P2_feat":      {"arch": "p2_feat",  "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "n_anchors": 13125},
-        "Dense_P2":     {"arch": "dense_p2", "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "n_anchors": 53125},
-        "C0_hires1120": {"arch": "c0",       "imgsz": 1120, "batch": 8,  "top_k": 0,   "lambda_split": 0.0, "n_anchors": 25725},
-        "SRO2O_k768":   {"arch": "sro2o",    "imgsz": 800,  "batch": 16, "top_k": 768, "lambda_split": 1.0, "n_anchors": 16197},
-        "SRO2O_k512":   {"arch": "sro2o",    "imgsz": 800,  "batch": 16, "top_k": 512, "lambda_split": 1.0, "n_anchors": 15173},
+        "C0":           {"arch": "c0",       "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "n_anchors": 13125, "recipe_overrides": {}},
+        "C0_std_aug":   {
+            "arch": "c0",
+            "imgsz": 800,
+            "batch": 16,
+            "top_k": 0,
+            "lambda_split": 0.0,
+            "n_anchors": 13125,
+            "recipe_overrides": {
+                "mosaic": 1.0,
+                "close_mosaic": 10,
+                "scale": 0.5,
+                "translate": 0.1,
+                "hsv_h": 0.015,
+                "hsv_s": 0.7,
+                "hsv_v": 0.4,
+            },
+        },
+        "P2_feat":      {"arch": "p2_feat",  "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "n_anchors": 13125, "recipe_overrides": {}},
+        "Dense_P2":     {"arch": "dense_p2", "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "n_anchors": 53125, "recipe_overrides": {}},
+        "C0_hires1120": {"arch": "c0",       "imgsz": 1120, "batch": 8,  "top_k": 0,   "lambda_split": 0.0, "n_anchors": 25725, "recipe_overrides": {}},
+        "SRO2O_k768":   {"arch": "sro2o",    "imgsz": 800,  "batch": 16, "top_k": 768, "lambda_split": 1.0, "n_anchors": 16197, "recipe_overrides": {}},
+        "SRO2O_k512":   {"arch": "sro2o",    "imgsz": 800,  "batch": 16, "top_k": 512, "lambda_split": 1.0, "n_anchors": 15173, "recipe_overrides": {}},
     }
     if arm not in specs:
         raise ValueError(f"Unknown Step-2 arm: {arm}")
@@ -617,9 +635,11 @@ def smoke_cuda(args):
     for arm in smoke_arms:
         spec = get_step2_spec(arm)
         imgsz = spec["imgsz"]
-        cfg_a = get_cfg(DEFAULT_CFG, overrides=dict(task="obb", imgsz=imgsz, epochs=24, rect=False, cache=False, mosaic=0.0))
+        aug_ov = dict(task="obb", imgsz=imgsz, epochs=24, rect=False, cache=False, mosaic=0.0)
+        aug_ov.update(spec.get("recipe_overrides", {}))
+        cfg_a = get_cfg(DEFAULT_CFG, overrides=aug_ov)
         ds_a = YOLODataset(
-            img_path=data_dict["train"], imgsz=imgsz, batch_size=2, augment=False,
+            img_path=data_dict["train"], imgsz=imgsz, batch_size=2, augment=bool(aug_ov.get("mosaic", 0.0) > 0.0),
             hyp=cfg_a, rect=False, cache=False, single_cls=False, stride=32, pad=0.0, task="obb", data=data_dict,
         )
         b_a = next(iter(build_dataloader(ds_a, batch=2, workers=0, shuffle=False)))
@@ -723,10 +743,10 @@ def smoke_cuda(args):
                     xywhr = r0.obb.xywhr
                     if len(xywhr) > 0:
                         assert torch.isfinite(xywhr).all(), f"Non-finite xywhr on {arm} nms={nms_flag}"
-                        assert float(xywhr[:, :2].min().item()) >= -64.0 and float(xywhr[:, :2].max().item()) <= 864.0, (
+                        assert float(xywhr[:, :2].min().item()) >= -64.0 and float(xywhr[:, :2].max().item()) <= max(864.0, float(imgsz) + 64.0), (
                             f"Center coord out of range on {arm} nms={nms_flag}: {xywhr[:3, :2]}"
                         )
-                        assert float(xywhr[:, 2:4].min().item()) >= 0.0 and float(xywhr[:, 2:4].max().item()) <= 1600.0, (
+                        assert float(xywhr[:, 2:4].min().item()) >= 0.0 and float(xywhr[:, 2:4].max().item()) <= max(1600.0, float(imgsz) * 2.0), (
                             f"WH size out of range on {arm} nms={nms_flag}: {xywhr[:3, 2:4]}"
                         )
 
@@ -769,6 +789,8 @@ def self_test():
     for arm in ALL_STEP2_ARMS:
         sp = get_step2_spec(arm)
         assert sp["imgsz"] in (800, 1120) and sp["batch"] in (8, 16)
+    assert get_step2_spec("C0_std_aug")["recipe_overrides"]["mosaic"] == 1.0
+    assert get_step2_spec("C0").get("recipe_overrides", {}) == {}
 
     # 2. Verify router split target + recall math
     # 2x2 image, 1 tiny GT at (x=12, y=12, w=6, h=6) -> P3 cell (ix=1, iy=1) in 4x4 grid (32x32 img)
@@ -898,7 +920,7 @@ def self_test():
             else:
                 sys.modules[k] = prev
 
-    print("STAGE4_STEP2_TRAIN SELF-TEST PASSED: specs(6), split_target_large_ignored, router_recall_hit_and_miss, loss_contract_cpu")
+    print(f"STAGE4_STEP2_TRAIN SELF-TEST PASSED: specs({len(ALL_STEP2_ARMS)}), split_target_large_ignored, router_recall_hit_and_miss, loss_contract_cpu")
 
 
 def main():
@@ -962,6 +984,7 @@ def main():
         device=0,
         model="yolo26n-obb.yaml",
     )
+    recipe.update(spec.get("recipe_overrides", {}))
 
     diag_state = {"batches": 0, "o2o_pos": 0, "o2o_p2_pos": 0, "router_batches": 0, "router_rec_sum": 0.0, "split_loss_sum": 0.0}
     runtime_checks: Dict[str, Any] = {
