@@ -1,0 +1,104 @@
+{
+  "protocol": "Step 2A Pilot (STAGE2_S17_DIAG_V3 + P2_feat, SRO2O_k768, Dense_P2, C0_hires1120 @ seed=29, 24ep, val ONLY)",
+  "code_sha256": "028fd1e0494e84ee7e865c3a91f74e495b9410233c60d74375da174545a9a963",
+  "modules_sha256": "f297266cadd58ef4a75e87a93ae17b190e20636f913c8a9d00aa6cdf930db764",
+  "runs": {
+    "P2_feat_s29_ep24": {
+      "arm": "P2_feat",
+      "spec": {
+        "arch": "p2_feat",
+        "imgsz": 800,
+        "batch": 16,
+        "top_k": 0,
+        "lambda_split": 0.0,
+        "n_anchors": 13125
+      },
+      "seed": 29,
+      "epochs": 24,
+      "train_complete": true,
+      "eval_complete": true,
+      "complete": true,
+      "backbone_0_10_init_sha256": "327306c5b895d5f77084d9adff077e7eabf9057f98e1a4009037465695ab069f",
+      "n_params": 2703759,
+      "gflops_e2e": 9.87498,
+      "checkpoint_sha256": "5a9932374f5f8944723a3c32f4994454a8a59da1397e22fcc8d047b3705c928d",
+      "code_sha256": "028fd1e0494e84ee7e865c3a91f74e495b9410233c60d74375da174545a9a963",
+      "modules_sha256": "f297266cadd58ef4a75e87a93ae17b190e20636f913c8a9d00aa6cdf930db764",
+      "protocol_sha256": "96c7e928261554a7e81c430cec03138c3b4769cc9e98a69b18fde39d9748a692",
+      "train_seconds": 2588.2,
+      "eval_timings": {
+        "e2e_sec": 39.65,
+        "nms_sec": 38.46
+      },
+      "eval_val": {
+        "e2e": {
+          "AP": 0.13800232508156782,
+          "AP50": 0.4034615683030872,
+          "AP75": 0.05718214046117407,
+          "AP_vt": 0.050960940820764494,
+          "AP_t": 0.13506756723135435,
+          "AP_s": 0.18637493509216954,
+          "AP_m": 0.32471417027176286
+        },
+        "nms": {
+          "AP": 0.14032730344273647,
+          "AP50": 0.4035416359926144,
+          "AP75": 0.06449049684252318,
+          "AP_vt": 0.04793011128803412,
+          "AP_t": 0.13579691870350405,
+          "AP_s": 0.19687604085803168,
+          "AP_m": 0.37179375646774515
+        }
+      }
+    },
+    "SRO2O_k768_s29_ep24": {
+      "arm": "SRO2O_k768",
+      "spec": {
+        "arch": "sro2o",
+        "imgsz": 800,
+        "batch": 16,
+        "top_k": 768,
+        "lambda_split": 1.0,
+        "n_anchors": 16197
+      },
+      "seed": 29,
+      "epochs": 24,
+      "train_complete": true,
+      "eval_complete": true,
+      "complete": true,
+      "backbone_0_10_init_sha256": "327306c5b895d5f77084d9adff077e7eabf9057f98e1a4009037465695ab069f",
+      "n_params": 2697865,
+      "gflops_e2e": 11.48842,
+      "checkpoint_sha256": "40d579a530799f2b07549045c5b93bd78d8177273d2a2b55489114cf296bb136",
+      "code_sha256": "028fd1e0494e84ee7e865c3a91f74e495b9410233c60d74375da174545a9a963",
+      "modules_sha256": "f297266cadd58ef4a75e87a93ae17b190e20636f913c8a9d00aa6cdf930db764",
+      "protocol_sha256": "40520b6a2bf038a5983a2689c2997b3932a594a8e46fe856245fc7cfaea425b5",
+      "train_seconds": 3019.9,
+      "eval_timings": {
+        "e2e_sec": 45.71,
+        "nms_sec": 43.97
+      },
+      "eval_val": {
+        "e2e": {
+          "AP": 0.13250132110236065,
+          "AP50": 0.39941583682625437,
+          "AP75": 0.05154825254224279,
+          "AP_vt": 0.04647954545110798,
+          "AP_t": 0.12448016381607865,
+          "AP_s": 0.19861564072183283,
+          "AP_m": 0.2985661329251803
+        },
+        "nms": {
+          "AP": 0.12882354563868187,
+          "AP50": 0.3935112591938335,
+          "AP75": 0.05133324622130674,
+          "AP_vt": 0.049094028036215105,
+          "AP_t": 0.12077886777917375,
+          "AP_s": 0.19147305295422398,
+          "AP_m": 0.33324380428340505
+        }
+      }
+    }
+  },
+  "total_elapsed_sec": 23829.9
+}
