@@ -13,3 +13,11 @@
 
 ## Step-2A raw outputs archived
 `experiments/q1-obs-erf/step2a_results/` (STEP2A_PILOT_SUMMARY_1.json, STAGE2_S17_DIAG_V3.json [status INCOMPLETE], per-epoch step2 diag jsonl for P2_feat and SRO2O_k768).
+
+## Correction after full-context read (same day)
+The review loop ran before the orchestrator had read the full project history. After reading all branches (incl. `admin/paper-results` draft and its 2026-11-09 review, annex A3 log), all q1-obs-erf audits, Obsidian handoffs/lessons and two subagent digests of notes 01-09:
+- E1'' is largely redundant with S0 (`s0_results/S0_PART2.json`, 256 val images, c11 A0/A2 s4): GT substitution of centre alone lifts AP_vt 0.040 -> 0.080, size alone -> 0.050, angle alone -> 0.043, centre+size -> 0.231, all geometry -> 0.417 (A2 s4). Angle error on elongated (AR >= 1.5) matched vt boxes is small (median 3.15 deg at 4-8 px, C11x analysis notebook). E1'' is downgraded to an optional replication; it is not the decisive next experiment.
+- Known e1_ladder caveats: min-side-2 px filter applied to sqrt(area) instead of minAreaRect side; GT shape taken from a rectangle fit while L3 uses the original polygon (only 31.4 % of GT polygons round-trip at IoU >= 0.999).
+- Rec50_opt/rec75_opt cited above come from a 12-epoch Round-1 C0, not the 24-epoch C0.
+- The test split of woX was already scored in the C11/C11x phase (seeds 1-5); it is not an untouched holdout for a Q1 claim.
+
