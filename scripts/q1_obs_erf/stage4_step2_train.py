@@ -42,7 +42,9 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from q1_step2_modules import (
+    DeFCN3DMFOBB26,
     DenseP2OBB26,
+    OGCOBB26,
     P2FeatOBB26,
     SplitRoutedOBB26,
     clone_obb26_to_4scale,
@@ -59,18 +61,23 @@ ALL_STEP2_ARMS = (
     "C0_hires1120",
     "SRO2O_k768",
     "SRO2O_k512",
+    "DeFCN_3DMF",
+    "OGC_O2O",
+    "C0_NearSoft",
+    "OGC_NearSoft",
 )
 
 
 def get_step2_spec(arm: str) -> Dict[str, Any]:
     specs = {
-        "C0":           {"arch": "c0",       "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "n_anchors": 13125, "recipe_overrides": {}},
+        "C0":           {"arch": "c0",         "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 13125, "recipe_overrides": {}},
         "C0_std_aug":   {
             "arch": "c0",
             "imgsz": 800,
             "batch": 16,
             "top_k": 0,
             "lambda_split": 0.0,
+            "near_neg_weight": 1.0,
             "n_anchors": 13125,
             "recipe_overrides": {
                 "mosaic": 1.0,
@@ -82,11 +89,15 @@ def get_step2_spec(arm: str) -> Dict[str, Any]:
                 "hsv_v": 0.4,
             },
         },
-        "P2_feat":      {"arch": "p2_feat",  "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "n_anchors": 13125, "recipe_overrides": {}},
-        "Dense_P2":     {"arch": "dense_p2", "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "n_anchors": 53125, "recipe_overrides": {}},
-        "C0_hires1120": {"arch": "c0",       "imgsz": 1120, "batch": 8,  "top_k": 0,   "lambda_split": 0.0, "n_anchors": 25725, "recipe_overrides": {}},
-        "SRO2O_k768":   {"arch": "sro2o",    "imgsz": 800,  "batch": 16, "top_k": 768, "lambda_split": 1.0, "n_anchors": 16197, "recipe_overrides": {}},
-        "SRO2O_k512":   {"arch": "sro2o",    "imgsz": 800,  "batch": 16, "top_k": 512, "lambda_split": 1.0, "n_anchors": 15173, "recipe_overrides": {}},
+        "P2_feat":      {"arch": "p2_feat",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 13125, "recipe_overrides": {}},
+        "Dense_P2":     {"arch": "dense_p2",   "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 53125, "recipe_overrides": {}},
+        "C0_hires1120": {"arch": "c0",         "imgsz": 1120, "batch": 8,  "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 25725, "recipe_overrides": {}},
+        "SRO2O_k768":   {"arch": "sro2o",      "imgsz": 800,  "batch": 16, "top_k": 768, "lambda_split": 1.0, "near_neg_weight": 1.0, "n_anchors": 16197, "recipe_overrides": {}},
+        "SRO2O_k512":   {"arch": "sro2o",      "imgsz": 800,  "batch": 16, "top_k": 512, "lambda_split": 1.0, "near_neg_weight": 1.0, "n_anchors": 15173, "recipe_overrides": {}},
+        "DeFCN_3DMF":   {"arch": "defcn_3dmf", "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 13125, "recipe_overrides": {}},
+        "OGC_O2O":      {"arch": "ogc_o2o",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 13125, "recipe_overrides": {}},
+        "C0_NearSoft":  {"arch": "c0",         "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "n_anchors": 13125, "recipe_overrides": {}},
+        "OGC_NearSoft": {"arch": "ogc_o2o",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "n_anchors": 13125, "recipe_overrides": {}},
     }
     if arm not in specs:
         raise ValueError(f"Unknown Step-2 arm: {arm}")
@@ -202,14 +213,24 @@ def install_step2_assigner_patch():
     return restore
 
 
-def install_step2_criterion_patch(step2_e2e_cls, lambda_split: float, diag_state: Optional[dict]):
+def install_step2_criterion_patch(
+    step2_e2e_cls,
+    lambda_split: float,
+    diag_state: Optional[dict],
+    near_neg_weight: float = 1.0,
+):
     """Patch OBBModel.init_criterion at class level so ModelEMA/checkpoint serialization holds zero lambdas."""
     from ultralytics.nn.tasks import OBBModel
 
     orig_init = OBBModel.init_criterion
 
     def patched_init_criterion(self):
-        return step2_e2e_cls(self, lambda_split=lambda_split, diag_state=diag_state)
+        return step2_e2e_cls(
+            self,
+            lambda_split=lambda_split,
+            diag_state=diag_state,
+            near_neg_weight=near_neg_weight,
+        )
 
     OBBModel.init_criterion = patched_init_criterion
 
@@ -223,12 +244,21 @@ def _build_step2_loss_classes():
     import ultralytics.utils.loss as uloss
 
     class Step2OBBLoss(uloss.v8OBBLoss):
-        """Extension of v8OBBLoss supporting per-image sparse anchors (`custom_anchors`) + split router loss."""
+        """Extension of v8OBBLoss supporting sparse anchors, split router loss & NearSoft o2o negative weighting."""
 
-        def __init__(self, model, tal_topk=10, tal_topk2=None, lambda_split: float = 0.0, diag_state: Optional[dict] = None):
+        def __init__(
+            self,
+            model,
+            tal_topk=10,
+            tal_topk2=None,
+            lambda_split: float = 0.0,
+            diag_state: Optional[dict] = None,
+            near_neg_weight: float = 1.0,
+        ):
             super().__init__(model, tal_topk=tal_topk, tal_topk2=tal_topk2)
             self.lambda_split = float(lambda_split)
             self.diag_state = diag_state
+            self.near_neg_weight = float(near_neg_weight)
             self.branch_role = "o2o" if tal_topk2 is not None else "o2m"
             self.last_split_loss_scaled: Optional[torch.Tensor] = None
 
@@ -250,7 +280,8 @@ def _build_step2_loss_classes():
 
         def loss(self, preds, batch):
             self.last_split_loss_scaled = None
-            if not isinstance(preds, dict) or "custom_anchors" not in preds:
+            has_custom = isinstance(preds, dict) and ("custom_anchors" in preds)
+            if not isinstance(preds, dict) or (not has_custom and self.near_neg_weight >= 1.0):
                 return super().loss(preds, batch)
 
             loss = torch.zeros(4, device=self.device)  # box, cls, dfl, angle
@@ -259,11 +290,18 @@ def _build_step2_loss_classes():
                 preds["scores"].permute(0, 2, 1).contiguous(),
                 preds["angle"].permute(0, 2, 1).contiguous(),
             )
-            anchor_points = preds["custom_anchors"].to(device=self.device, dtype=pred_scores.dtype)
-            stride_tensor = preds["custom_strides"].to(device=self.device, dtype=pred_scores.dtype)
             batch_size = pred_angle.shape[0]
-
             dtype = pred_scores.dtype
+            if has_custom:
+                anchor_points = preds["custom_anchors"].to(device=self.device, dtype=dtype)
+                stride_tensor = preds["custom_strides"].to(device=self.device, dtype=dtype)
+            else:
+                from ultralytics.utils.tal import make_anchors
+
+                ap_pts, st_ten = make_anchors(preds["feats"], self.stride, 0.5)
+                anchor_points = ap_pts.to(device=self.device, dtype=dtype).unsqueeze(0).expand(batch_size, -1, -1)
+                stride_tensor = st_ten.to(device=self.device, dtype=dtype)
+
             imgsz = torch.tensor(preds["feats"][0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]
 
             # Targets (mirroring Ultralytics 8.4.174 v8OBBLoss.loss including >=2px GT filter!)
@@ -311,8 +349,23 @@ def _build_step2_loss_classes():
 
             target_scores_sum = max(target_scores.sum(), 1)
 
-            # Cls loss (including class_weights if set)
+            # Cls loss (with optional same-class near-GT negative softening on one2one + class_weights)
             bce_loss = self.bce(pred_scores, target_scores.to(dtype))
+            if self.near_neg_weight < 1.0 and mask_gt.any():
+                with torch.no_grad():
+                    gt_a2 = gt_bboxes.clone()
+                    small_m = (gt_a2[..., 2:4] < 16.0) & mask_gt.bool()
+                    gt_a2[..., 2:4] = torch.where(small_m, torch.full_like(gt_a2[..., 2:4], 16.0), gt_a2[..., 2:4])
+                    in_a2 = points_in_rboxes_3d_safe(anc_px, gt_a2) & mask_gt.squeeze(-1).bool().unsqueeze(-1)
+                    cls_long = gt_labels.squeeze(-1).long()
+                    valid_m = mask_gt.squeeze(-1).bool()
+                    near_same_cls = torch.stack(
+                        [(in_a2 & ((cls_long == ci) & valid_m).unsqueeze(-1)).any(dim=1) for ci in range(self.nc)],
+                        dim=-1,
+                    )
+                    is_near_neg = near_same_cls & (target_scores <= 0)
+                    w_bce = torch.where(is_near_neg, float(self.near_neg_weight), 1.0).to(bce_loss.dtype)
+                bce_loss = bce_loss * w_bce
             if getattr(self, "class_weights", None) is not None:
                 bce_loss *= self.class_weights
             loss[1] = bce_loss.sum() / target_scores_sum
@@ -365,12 +418,21 @@ def _build_step2_loss_classes():
     class Step2E2ELoss(uloss.E2ELoss):
         """E2ELoss wrapping Step2OBBLoss while preserving upstream updates/decay schedule."""
 
-        def __init__(self, model, lambda_split: float = 0.0, diag_state: Optional[dict] = None):
+        def __init__(
+            self,
+            model,
+            lambda_split: float = 0.0,
+            diag_state: Optional[dict] = None,
+            near_neg_weight: float = 1.0,
+        ):
             super().__init__(model, loss_fn=Step2OBBLoss)
             self.lambda_split = float(lambda_split)
+            self.near_neg_weight = float(near_neg_weight)
             self.one2many.lambda_split = float(lambda_split)
+            self.one2many.near_neg_weight = 1.0
             self.one2many.diag_state = diag_state
             self.one2one.lambda_split = 0.0
+            self.one2one.near_neg_weight = float(near_neg_weight)
             self.one2one.diag_state = diag_state
 
         def __call__(self, preds, batch):
@@ -392,6 +454,18 @@ def attach_step2_architecture(model: nn.Module, arm: str, spec: Dict[str, Any]):
     register_step2_modules_in_ultralytics()
     arch = spec["arch"]
     if arch == "c0":
+        return
+
+    base_head = model.model[-1]
+    if arch == "defcn_3dmf":
+        new_head = DeFCN3DMFOBB26(base_head)
+        model.model[-1] = new_head
+        model.stride = new_head.stride
+        return
+    if arch == "ogc_o2o":
+        new_head = OGCOBB26(base_head)
+        model.model[-1] = new_head
+        model.stride = new_head.stride
         return
 
     # Probe exact channel dimensions via a dry CPU pass on 1x3x64x64
@@ -662,7 +736,12 @@ def smoke_cuda(args):
         ca.apply_arm("A2")
         restore_sel = install_step2_assigner_patch()
         diag_st = {"batches": 0, "o2o_pos": 0, "o2o_p2_pos": 0, "router_batches": 0, "router_rec_sum": 0.0, "split_loss_sum": 0.0}
-        restore_crit = install_step2_criterion_patch(Step2E2ELoss, spec["lambda_split"], diag_st)
+        restore_crit = install_step2_criterion_patch(
+            Step2E2ELoss,
+            spec["lambda_split"],
+            diag_st,
+            near_neg_weight=float(spec.get("near_neg_weight", 1.0)),
+        )
         try:
             opt = torch.optim.SGD([p for p in net.parameters() if p.requires_grad], lr=1e-4)
             ema = ModelEMA(net)
@@ -920,7 +999,43 @@ def self_test():
             else:
                 sys.modules[k] = prev
 
-    print(f"STAGE4_STEP2_TRAIN SELF-TEST PASSED: specs({len(ALL_STEP2_ARMS)}), split_target_large_ignored, router_recall_hit_and_miss, loss_contract_cpu")
+    # 4. NearSoft loss unit check (pos=1.0, far_bg=1.0, same-class inside-A2 neg=0.5)
+    saved_mods2 = {k: sys.modules.get(k) for k in ("ultralytics", "ultralytics.utils", "ultralytics.utils.loss")}
+    try:
+        for k in saved_mods2:
+            sys.modules[k] = types.ModuleType(k)
+        sys.modules["ultralytics.utils.loss"] = mock_uloss
+        S2Loss_n, _ = _build_step2_loss_classes()
+        l_full = S2Loss_n(nn.Linear(1, 1), tal_topk=7, tal_topk2=1, near_neg_weight=1.0)
+        l_soft = S2Loss_n(nn.Linear(1, 1), tal_topk=7, tal_topk2=1, near_neg_weight=0.5)
+        # Anchor 0: at GT center (16, 16) -> fg pos=1.0; Anchor 1: near twin (20, 20) inside A2 16x16 -> same-class neg; Anchor 2: far (200, 200)
+        anc3 = torch.tensor([[[16.0, 16.0], [20.0, 20.0], [200.0, 200.0]]], dtype=torch.float32)
+        st3 = torch.ones((3, 1), dtype=torch.float32)
+        bx_n = torch.zeros((1, 4, 3))
+        an_n = torch.zeros((1, 1, 3))
+        sc_near = torch.full((1, 8, 3), -30.0)
+        sc_near[0, 0, 0] = 30.0  # positive anchor 0 (~0 BCE loss)
+        sc_near[0, 0, 1] = 2.0   # near same-class neg at anchor 1, class 0
+        sc_far = torch.full((1, 8, 3), -30.0)
+        sc_far[0, 0, 0] = 30.0   # positive anchor 0 (~0 BCE loss)
+        sc_far[0, 0, 2] = 2.0    # far neg at anchor 2, class 0
+        fb = {"img": torch.zeros((1, 3, 32, 32)), "batch_idx": torch.tensor([0.0]), "cls": torch.tensor([[0.0]]), "bboxes": torch.tensor([[0.5, 0.5, 0.2, 0.2, 0.0]])}
+        fp_near = {"boxes": bx_n, "scores": sc_near, "angle": an_n, "feats": [torch.zeros((1, 8, 4, 4))], "custom_anchors": anc3, "custom_strides": st3}
+        fp_far = {"boxes": bx_n, "scores": sc_far, "angle": an_n, "feats": [torch.zeros((1, 8, 4, 4))], "custom_anchors": anc3, "custom_strides": st3}
+        cls_near_10 = float(l_full.loss(fp_near, fb)[0][1].item())
+        cls_near_05 = float(l_soft.loss(fp_near, fb)[0][1].item())
+        cls_far_10 = float(l_full.loss(fp_far, fb)[0][1].item())
+        cls_far_05 = float(l_soft.loss(fp_far, fb)[0][1].item())
+        assert abs(cls_far_10 - cls_far_05) < 1e-6, (cls_far_10, cls_far_05)
+        assert abs(cls_near_05 - 0.5 * cls_near_10) < 1e-5, (cls_near_10, cls_near_05)
+    finally:
+        for k, prev in saved_mods2.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+    print(f"STAGE4_STEP2_TRAIN SELF-TEST PASSED: specs({len(ALL_STEP2_ARMS)}), split_target_large_ignored, router_recall_hit_and_miss, loss_contract_cpu, nearsoft_ok")
 
 
 def main():
@@ -1069,7 +1184,12 @@ def main():
 
     ca.apply_arm("A2")
     restore_sel = install_step2_assigner_patch()
-    restore_crit = install_step2_criterion_patch(Step2E2ELoss, spec["lambda_split"], diag_state)
+    restore_crit = install_step2_criterion_patch(
+        Step2E2ELoss,
+        spec["lambda_split"],
+        diag_state,
+        near_neg_weight=float(spec.get("near_neg_weight", 1.0)),
+    )
     trainer = Step2OBBTrainer(overrides=recipe)
     trainer.add_callback("on_train_start", on_train_start)
     trainer.add_callback("on_train_epoch_end", on_ep_end)

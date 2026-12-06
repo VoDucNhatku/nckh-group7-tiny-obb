@@ -744,13 +744,408 @@ class SplitRoutedOBB26(_UltraDetect):
         )
 
 
+def aligned_probiou_fp32(obb1: torch.Tensor, obb2: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+    """Elementwise aligned ProbIoU in explicit FP32 for same-shape `(..., 5)` pixel [cx, cy, w, h, theta] tensors."""
+    with torch.amp.autocast(device_type=obb1.device.type, enabled=False):
+        b1 = obb1.float()
+        b2 = obb2.float()
+        x1, y1, w1, h1, r1 = b1.unbind(-1)
+        x2, y2, w2, h2, r2 = b2.unbind(-1)
+        w1 = w1.clamp(min=0.5)
+        h1 = h1.clamp(min=0.5)
+        w2 = w2.clamp(min=0.5)
+        h2 = h2.clamp(min=0.5)
+
+        v1w = (w1 * w1) / 12.0
+        v1h = (h1 * h1) / 12.0
+        c1, s1 = torch.cos(r1), torch.sin(r1)
+        a1 = v1w * c1 * c1 + v1h * s1 * s1
+        b1_c = v1w * s1 * s1 + v1h * c1 * c1
+        c1_c = (v1w - v1h) * c1 * s1
+
+        v2w = (w2 * w2) / 12.0
+        v2h = (h2 * h2) / 12.0
+        c2, s2 = torch.cos(r2), torch.sin(r2)
+        a2 = v2w * c2 * c2 + v2h * s2 * s2
+        b2_c = v2w * s2 * s2 + v2h * c2 * c2
+        c2_c = (v2w - v2h) * c2 * s2
+
+        sa = a1 + a2
+        sb = b1_c + b2_c
+        sc = c1_c + c2_c
+        denom = sa * sb - sc * sc + eps
+        dx = x1 - x2
+        dy = y1 - y2
+        t1 = ((sa * dy * dy + sb * dx * dx) / denom) * 0.25
+        t2 = ((sc * (-dx) * dy) / denom) * 0.5
+        det1 = (a1 * b1_c - c1_c * c1_c).clamp(min=0.0)
+        det2 = (a2 * b2_c - c2_c * c2_c).clamp(min=0.0)
+        t3 = (denom / (4.0 * torch.sqrt(det1 * det2 + eps) + eps)).clamp(min=eps).log() * 0.5
+        bd = (t1 + t2 + t3).clamp(eps, 100.0)
+        hd = torch.sqrt((1.0 - torch.exp(-bd) + eps).clamp(min=0.0))
+        return (1.0 - hd).clamp(0.0, 1.0)
+
+
+def d4_self_geom_features_fp32(box_px: torch.Tensor, anc_px: torch.Tensor, stride_val: float) -> torch.Tensor:
+    """Compute D_4-invariant self-geometry descriptor `(B, 6, H, W)` from detached `(B, H, W, 5)` pixel boxes."""
+    with torch.amp.autocast(device_type=box_px.device.type, enabled=False):
+        b = box_px.detach().float()
+        anc = anc_px.float()
+        s = max(float(stride_val), 1.0)
+        dx = ((b[..., 0] - anc[..., 0]) / s).clamp(-8.0, 8.0)
+        dy = ((b[..., 1] - anc[..., 1]) / s).clamp(-8.0, 8.0)
+        wc = b[..., 2].clamp(min=0.5)
+        hc = b[..., 3].clamp(min=0.5)
+        log_area = 0.5 * torch.log((wc * hc) / (s * s))
+        log_ar = torch.log(torch.maximum(wc, hc) / torch.minimum(wc, hc))
+        w2, h2 = wc * wc, hc * hc
+        aniso = (w2 - h2) / (w2 + h2 + 1e-6)
+        ang2 = 2.0 * b[..., 4]
+        q_cos = aniso * torch.cos(ang2)
+        q_sin = aniso * torch.sin(ang2)
+        return torch.stack([dx, dy, log_area, log_ar, q_cos, q_sin], dim=1)
+
+
+def _decode_level_boxes_detached(
+    base_head: nn.Module,
+    box_l: torch.Tensor,
+    ang_l: torch.Tensor,
+    stride_val: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Decode one pyramid level's detached `(B, 4*reg_max, H, W)` & `(B, 1, H, W)` -> `(B, H, W, 5)` & `(H, W, 2)`."""
+    bs, _, h, w = box_l.shape
+    dev = box_l.device
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        sy = torch.arange(h, device=dev, dtype=torch.float32) + 0.5
+        sx = torch.arange(w, device=dev, dtype=torch.float32) + 0.5
+        gy, gx = torch.meshgrid(sy, sx, indexing="ij")
+        anc_grid = torch.stack([gx, gy], dim=-1).reshape(-1, 2)  # (H*W, 2)
+        anc_px = (anc_grid * float(stride_val)).view(h, w, 2)
+
+        bx_det = box_l.detach().float().reshape(bs, -1, h * w)
+        dfl = getattr(base_head, "dfl", None)
+        if dfl is not None and int(getattr(base_head, "reg_max", 1)) > 1:
+            bx_det = dfl(bx_det)
+        bx_det = bx_det[:, :4, :].permute(0, 2, 1).contiguous()  # (B, H*W, 4)
+        an_det = ang_l.detach().float().reshape(bs, 1, h * w).permute(0, 2, 1).contiguous()  # (B, H*W, 1)
+        xywh_grid = decode_obb_dist_fallback(bx_det, an_det, anc_grid)
+        xywh_px = xywh_grid * float(stride_val)
+        obb_px = torch.cat([xywh_px, an_det], dim=-1).view(bs, h, w, 5)
+        return obb_px, anc_px
+
+
+class _BaseThreeScaleOBB26Wrapper(_UltraDetect):
+    """Shared Ultralytics OBB26 lifecycle wrapper operating on standard P3-P5 inputs."""
+
+    def __init__(self, base_head: nn.Module):
+        nn.Module.__init__(self)
+        self.base_head = base_head
+        self.stride = base_head.stride
+        self.nc = int(base_head.nc)
+        self.no = int(base_head.no)
+        self.nl = int(base_head.nl)
+        self.reg_max = int(getattr(base_head, "reg_max", 1))
+        self.cv2 = None
+        self.cv3 = ()
+        self.one2one_cv3 = ()
+        self.anchors = torch.empty(0)
+        self.strides = torch.empty(0)
+        self.f = list(getattr(base_head, "f", [16, 19, 22]))
+        self.i = int(getattr(base_head, "i", 23))
+        self.type = type(self).__name__
+
+    def _apply(self, fn):
+        nn.Module._apply(self, fn)
+        if isinstance(getattr(self.base_head, "stride", None), torch.Tensor):
+            self.base_head.stride = fn(self.base_head.stride)
+            self.stride = self.base_head.stride
+        if hasattr(self.base_head, "anchors") and isinstance(self.base_head.anchors, torch.Tensor):
+            self.base_head.anchors = fn(self.base_head.anchors)
+            self.anchors = self.base_head.anchors
+        if hasattr(self.base_head, "strides") and isinstance(self.base_head.strides, torch.Tensor):
+            self.base_head.strides = fn(self.base_head.strides)
+            self.strides = self.base_head.strides
+        return self
+
+    @property
+    def one2one_cv2(self):
+        return getattr(self.base_head, "one2one_cv2", None)
+
+    @property
+    def end2end(self) -> bool:
+        return bool(getattr(self.base_head, "end2end", False))
+
+    @end2end.setter
+    def end2end(self, v: bool):
+        self.base_head.end2end = v
+
+    @property
+    def max_det(self) -> int:
+        return int(getattr(self.base_head, "max_det", 300))
+
+    @max_det.setter
+    def max_det(self, v: int):
+        self.base_head.max_det = v
+
+    @property
+    def names(self):
+        return getattr(self.base_head, "names", None)
+
+    @names.setter
+    def names(self, v):
+        self.base_head.names = v
+
+    @property
+    def agnostic_nms(self) -> bool:
+        return bool(getattr(self.base_head, "agnostic_nms", False))
+
+    @agnostic_nms.setter
+    def agnostic_nms(self, v: bool):
+        self.base_head.agnostic_nms = v
+
+    @property
+    def export(self) -> bool:
+        return bool(getattr(self.base_head, "export", False))
+
+    @export.setter
+    def export(self, v: bool):
+        self.base_head.export = v
+
+    @property
+    def format(self):
+        return getattr(self.base_head, "format", None)
+
+    @format.setter
+    def format(self, v):
+        self.base_head.format = v
+
+    @property
+    def dynamic(self) -> bool:
+        return bool(getattr(self.base_head, "dynamic", False))
+
+    @dynamic.setter
+    def dynamic(self, v: bool):
+        self.base_head.dynamic = v
+
+    def fuse(self):
+        return self
+
+    def _refine_one2one(self, o2o: Dict[str, Any], feats: List[torch.Tensor]) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def forward(self, x: List[torch.Tensor]):
+        has_o2m = getattr(self.base_head, "cv2", None) is not None
+        has_o2o = getattr(self.base_head, "one2one_cv2", None) is not None
+
+        preds_o2m = self.base_head.forward_head(x, **self.base_head.one2many) if has_o2m else None
+        preds_o2o = None
+        if has_o2o:
+            x_det = [xi.detach() for xi in x] if self.training else x
+            preds_o2o = self._refine_one2one(self.base_head.forward_head(x_det, **self.base_head.one2one), x_det)
+
+        if preds_o2m is not None and preds_o2o is not None:
+            preds: Dict[str, Any] = {"one2many": preds_o2m, "one2one": preds_o2o}
+        elif preds_o2o is not None:
+            preds = preds_o2o
+        elif preds_o2m is not None:
+            preds = preds_o2m
+        else:
+            raise RuntimeError("Both one2many and one2one branches are None")
+
+        if self.training:
+            return preds
+        act = preds["one2one" if self.end2end else "one2many"] if "one2one" in preds else preds
+        y = self.base_head._inference(act)
+        if self.end2end:
+            y = self.base_head.postprocess(y.permute(0, 2, 1))
+        return y if self.export else (y, preds)
+
+
+class DeFCN3DMFOBB26(_BaseThreeScaleOBB26Wrapper):
+    """DeFCN-style isotropic 3D Max Filtering prior-art baseline on OBB26's detached one2one branch."""
+
+    def __init__(self, base_head: nn.Module):
+        super().__init__(base_head)
+        c2 = 2 * self.nc
+        gn_groups = math.gcd(c2, 4) or 1
+        self.refiners = nn.ModuleList()
+        for _ in range(self.nl):
+            last = nn.Conv2d(c2, self.nc, kernel_size=1, bias=True)
+            nn.init.zeros_(last.weight)
+            nn.init.zeros_(last.bias)
+            self.refiners.append(
+                nn.Sequential(
+                    nn.Conv2d(c2, c2, kernel_size=3, stride=1, padding=1, bias=False),
+                    nn.GroupNorm(gn_groups, c2),
+                    nn.SiLU(inplace=True),
+                    last,
+                )
+            )
+
+    def _refine_one2one(self, o2o: Dict[str, Any], feats: List[torch.Tensor]) -> Dict[str, Any]:
+        bs = feats[0].shape[0]
+        sizes = [(int(f.shape[2]), int(f.shape[3])) for f in feats]
+        counts = [h * w for h, w in sizes]
+        z_chunks = o2o["scores"].split(counts, dim=2)
+        z_maps = [zc.view(bs, self.nc, h, w) for zc, (h, w) in zip(z_chunks, sizes)]
+
+        out_scores = []
+        for i, z_i in enumerate(z_maps):
+            h, w = sizes[i]
+            m_3d = torch.maximum(z_i, F.max_pool2d(z_i, kernel_size=3, stride=1, padding=1))
+            if i + 1 < len(z_maps):
+                m_up = F.interpolate(z_maps[i + 1], size=(h, w), mode="nearest")
+                m_3d = torch.maximum(m_3d, m_up)
+            if i > 0:
+                zf = z_maps[i - 1]
+                if zf.shape[2] == 2 * h and zf.shape[3] == 2 * w:
+                    m_dn = F.max_pool2d(zf, kernel_size=2, stride=2)
+                else:
+                    m_dn = F.adaptive_max_pool2d(zf, (h, w))
+                m_3d = torch.maximum(m_3d, m_dn)
+            delta = self.refiners[i](torch.cat([z_i, m_3d - z_i], dim=1))
+            out_scores.append((z_i + delta).reshape(bs, self.nc, h * w))
+
+        refined = dict(o2o)
+        refined["scores"] = torch.cat(out_scores, dim=2)
+        return refined
+
+
+class OGCOBB26(_BaseThreeScaleOBB26Wrapper):
+    """Oriented-Geometry-Conditioned 3D Competition (OGC-O2O) on OBB26's detached one2one branch."""
+
+    def __init__(self, base_head: nn.Module, init_alpha: float = 0.15):
+        super().__init__(base_head)
+        # D_4 self-geometry residual: 6 -> 16 -> nc (zero-init final layer)
+        geom_out = nn.Conv2d(16, self.nc, kernel_size=1, bias=True)
+        nn.init.zeros_(geom_out.weight)
+        nn.init.zeros_(geom_out.bias)
+        self.geom_mlp = nn.Sequential(
+            nn.Conv2d(6, 16, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            geom_out,
+        )
+        # Shared per-class competition modulator over [p_self, M_dom, M_peer] -> scalar delta_logit
+        comp_out = nn.Conv2d(16, 1, kernel_size=1, bias=True)
+        nn.init.zeros_(comp_out.weight)
+        nn.init.zeros_(comp_out.bias)
+        self.comp_mlp = nn.Sequential(
+            nn.Conv2d(3, 16, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            comp_out,
+        )
+        # Positive twin-inhibition coefficient softplus(alpha_raw) ~ init_alpha
+        init_raw = math.log(math.expm1(max(float(init_alpha), 1e-3)))
+        self.alpha_raw = nn.Parameter(torch.tensor(init_raw, dtype=torch.float32))
+
+    @staticmethod
+    def _gather_nbrs(
+        z_maps: List[torch.Tensor],
+        box_maps: List[torch.Tensor],
+        lvl: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Collect 8 boundary-masked intra-scale + 1-2 cross-scale neighbor logits, boxes & valid masks."""
+        z_u = z_maps[lvl]
+        b_u = box_maps[lvl]
+        bs, c, h, w = z_u.shape
+        dev = z_u.device
+
+        z_zp = F.pad(z_u, (1, 1, 1, 1))
+        b_zp = F.pad(b_u.permute(0, 3, 1, 2), (1, 1, 1, 1)).permute(0, 2, 3, 1)
+        valid_base = torch.ones((1, 1, h, w), device=dev, dtype=torch.float32)
+        v_zp = F.pad(valid_base, (1, 1, 1, 1))
+
+        nbr_z, nbr_b, nbr_v = [], [], []
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                y0, x0 = 1 + dy, 1 + dx
+                nbr_z.append(z_zp[:, :, y0 : y0 + h, x0 : x0 + w])
+                nbr_b.append(b_zp[:, y0 : y0 + h, x0 : x0 + w, :])
+                nbr_v.append(v_zp[:, :, y0 : y0 + h, x0 : x0 + w].expand(bs, -1, -1, -1))
+
+        if lvl + 1 < len(z_maps):
+            z_up = F.interpolate(z_maps[lvl + 1], size=(h, w), mode="nearest")
+            b_up = F.interpolate(box_maps[lvl + 1].permute(0, 3, 1, 2), size=(h, w), mode="nearest").permute(0, 2, 3, 1)
+            nbr_z.append(z_up)
+            nbr_b.append(b_up)
+            nbr_v.append(torch.ones((bs, 1, h, w), device=dev, dtype=torch.float32))
+
+        if lvl > 0:
+            z_f = z_maps[lvl - 1]
+            b_f = box_maps[lvl - 1]
+            hf, wf = z_f.shape[2], z_f.shape[3]
+            if hf >= 2 * h and wf >= 2 * w:
+                z_blk = z_f[:, :, : 2 * h, : 2 * w].view(bs, c, h, 2, w, 2).permute(0, 1, 2, 4, 3, 5).reshape(bs, c, h, w, 4)
+                b_blk = b_f[:, : 2 * h, : 2 * w, :].view(bs, h, 2, w, 2, 5).permute(0, 1, 3, 5, 2, 4).reshape(bs, h, w, 5, 4)
+                pk = z_blk.sigmoid().amax(dim=1).argmax(dim=-1)  # (B, H, W) in 0..3
+                z_pk = z_blk.gather(-1, pk[:, None, :, :, None].expand(bs, c, h, w, 1)).squeeze(-1)
+                b_pk = b_blk.gather(-1, pk[:, :, :, None, None].expand(bs, h, w, 5, 1)).squeeze(-1)
+                nbr_z.append(z_pk)
+                nbr_b.append(b_pk)
+                nbr_v.append(torch.ones((bs, 1, h, w), device=dev, dtype=torch.float32))
+
+        return torch.stack(nbr_z, dim=2), torch.stack(nbr_b, dim=1), torch.stack(nbr_v, dim=2)
+
+    def _refine_one2one(self, o2o: Dict[str, Any], feats: List[torch.Tensor]) -> Dict[str, Any]:
+        bs = feats[0].shape[0]
+        sizes = [(int(f.shape[2]), int(f.shape[3])) for f in feats]
+        counts = [h * w for h, w in sizes]
+
+        bx_chunks = o2o["boxes"].split(counts, dim=2)
+        z_chunks = o2o["scores"].split(counts, dim=2)
+        an_chunks = o2o["angle"].split(counts, dim=2)
+
+        z_maps = [zc.float().view(bs, self.nc, h, w) for zc, (h, w) in zip(z_chunks, sizes)]
+        box_maps, anc_maps = [], []
+        for lvl, ((h, w), bc, ac) in enumerate(zip(sizes, bx_chunks, an_chunks)):
+            s_val = float(self.stride[lvl].item()) if torch.is_tensor(self.stride) else float(8 * (2 ** lvl))
+            obb_px, anc_px = _decode_level_boxes_detached(
+                self.base_head, bc.view(bs, -1, h, w), ac.view(bs, 1, h, w), s_val
+            )
+            box_maps.append(obb_px)
+            anc_maps.append((anc_px, s_val))
+
+        alpha = F.softplus(self.alpha_raw).to(device=z_maps[0].device, dtype=torch.float32)
+        out_scores = []
+        orig_dtype = o2o["scores"].dtype
+        for lvl, ((h, w), z_u, b_u) in enumerate(zip(sizes, z_maps, box_maps)):
+            z_nbrs, b_nbrs, v_nbrs = self._gather_nbrs(z_maps, box_maps, lvl)  # (B,C,K,H,W), (B,K,H,W,5), (B,1,K,H,W)
+            w_uv = aligned_probiou_fp32(b_u.unsqueeze(1).expand_as(b_nbrs), b_nbrs) * v_nbrs.squeeze(1)  # (B, K, H, W)
+            w_c = w_uv.unsqueeze(1)
+            m_dom = (w_c * F.relu(z_nbrs - z_u.unsqueeze(2))).amax(dim=2)  # (B, C, H, W)
+            m_peer = (w_c * z_nbrs.sigmoid()).amax(dim=2)  # (B, C, H, W)
+
+            anc_px, s_val = anc_maps[lvl]
+            phi = d4_self_geom_features_fp32(b_u, anc_px, s_val)  # (B, 6, H, W)
+            with torch.amp.autocast(device_type=z_u.device.type, enabled=False):
+                delta_geom = self.geom_mlp(phi)
+                comp_in = torch.stack([z_u.sigmoid(), m_dom, m_peer], dim=2).reshape(bs * self.nc, 3, h, w)
+                delta_comp = self.comp_mlp(comp_in).view(bs, self.nc, h, w)
+                z_ref = z_u - alpha * m_dom + delta_comp + delta_geom
+            out_scores.append(z_ref.to(orig_dtype).reshape(bs, self.nc, h * w))
+
+        refined = dict(o2o)
+        refined["scores"] = torch.cat(out_scores, dim=2)
+        return refined
+
+
 def register_step2_modules_in_ultralytics():
-    """Expose Step-2 wrapper classes to ultralytics namespaces for safe checkpoint unpickling."""
+    """Expose Step-2/3 wrapper classes to ultralytics namespaces for safe checkpoint unpickling."""
     try:
         import ultralytics.nn.modules as um
         import ultralytics.nn.tasks as ut
 
-        for cls in (P2FeatOBB26, DenseP2OBB26, SplitRoutedOBB26, _SparseBranchTower):
+        for cls in (
+            P2FeatOBB26,
+            DenseP2OBB26,
+            SplitRoutedOBB26,
+            _SparseBranchTower,
+            _BaseThreeScaleOBB26Wrapper,
+            DeFCN3DMFOBB26,
+            OGCOBB26,
+        ):
             setattr(um, cls.__name__, cls)
             ut.__dict__[cls.__name__] = cls
     except ImportError:
@@ -830,6 +1225,17 @@ class _MockBaseOBB26(nn.Module):
             "feats": feats,
         }
 
+    def _inference(self, act: dict) -> torch.Tensor:
+        n_tot = act["boxes"].shape[2]
+        return torch.cat(
+            [
+                torch.zeros((act["boxes"].shape[0], 4, n_tot), dtype=act["boxes"].dtype, device=act["boxes"].device),
+                act["scores"].sigmoid(),
+                act["angle"],
+            ],
+            dim=1,
+        )
+
     def forward(self, feats):
         o2m = self.forward_head(feats, **self.one2many)
         df = [f.detach() for f in feats]
@@ -838,15 +1244,7 @@ class _MockBaseOBB26(nn.Module):
         if self.training:
             return preds
         act = o2o if self.end2end else o2m
-        n_tot = act["boxes"].shape[2]
-        y_dec = torch.cat(
-            [
-                torch.zeros((feats[0].shape[0], 4, n_tot), dtype=feats[0].dtype, device=feats[0].device),
-                act["scores"].sigmoid(),
-                act["angle"],
-            ],
-            dim=1,
-        )
+        y_dec = self._inference(act)
         y = self.postprocess(y_dec.permute(0, 2, 1)) if self.end2end else y_dec
         return (y, preds)
 
@@ -949,9 +1347,77 @@ def self_test():
         half_m = copy.deepcopy(mod).eval().half()
         assert half_m.stride.dtype == torch.float16
 
+    # 5. Step-3A checks: D4 symmetry, ProbIoU twin suppression vs adjacent separation, detach isolation, pickle+fuse
+    b_a = torch.tensor([100.0, 120.0, 14.0, 4.0, 0.4], dtype=torch.float32)
+    b_b = torch.tensor([100.0, 120.0, 4.0, 14.0, 0.4 + math.pi * 0.5], dtype=torch.float32)
+    b_c = torch.tensor([100.0, 120.0, 14.0, 4.0, 0.4 + math.pi], dtype=torch.float32)
+    p_aa = float(aligned_probiou_fp32(b_a, b_a).item())
+    p_ab = float(aligned_probiou_fp32(b_a, b_b).item())
+    p_ac = float(aligned_probiou_fp32(b_a, b_c).item())
+    assert p_aa > 0.999 and abs(p_aa - p_ab) < 1e-6 and abs(p_aa - p_ac) < 1e-6, (p_aa, p_ab, p_ac)
+
+    anc_one = torch.tensor([[100.0, 120.0]], dtype=torch.float32)
+    phi_a = d4_self_geom_features_fp32(b_a.view(1, 1, 1, 5), anc_one.view(1, 1, 2), 8.0)
+    phi_b = d4_self_geom_features_fp32(b_b.view(1, 1, 1, 5), anc_one.view(1, 1, 2), 8.0)
+    phi_c = d4_self_geom_features_fp32(b_c.view(1, 1, 1, 5), anc_one.view(1, 1, 2), 8.0)
+    assert float((phi_a - phi_b).abs().max().item()) < 1e-5, "D4 w/h swap symmetry failed!"
+    assert float((phi_a - phi_c).abs().max().item()) < 1e-5, "D4 pi symmetry failed!"
+
+    defcn = DeFCN3DMFOBB26(copy.deepcopy(base)).train()
+    ogc = OGCOBB26(copy.deepcopy(base)).train()
+    fp3_s = torch.randn((b, c3, h3, w3), requires_grad=True)
+    fp4_s = torch.randn((b, c3, h3 // 2, w3 // 2), requires_grad=True)
+    fp5_s = torch.randn((b, c3, h3 // 4, w3 // 4), requires_grad=True)
+    for m_w in (defcn, ogc):
+        fp3_s.grad = fp4_s.grad = fp5_s.grad = None
+        m_w.zero_grad(set_to_none=True)
+        out_w = m_w([fp3_s, fp4_s, fp5_s])
+        loss_w = out_w["one2one"]["scores"].square().sum()
+        loss_w.backward()
+        assert fp3_s.grad is None or float(fp3_s.grad.abs().sum().item()) == 0.0
+        o2m_g = sum(float(p.grad.abs().sum().item()) for ml in m_w.base_head.one2many.values() for p in ml.parameters() if p.grad is not None)
+        assert o2m_g == 0.0, f"{type(m_w).__name__} leaked o2o grad to o2m!"
+        box_g = sum(float(p.grad.abs().sum().item()) for p in m_w.base_head.one2one_cv2.parameters() if p.grad is not None)
+        assert box_g == 0.0, f"{type(m_w).__name__} leaked competition grad to one2one_cv2!"
+
+        rel_w = pickle.loads(pickle.dumps(m_w)).eval()
+        for e2e_mode in (True, False):
+            rel_w.end2end = e2e_mode
+            ev_w = rel_w([fp3_s.detach(), fp4_s.detach(), fp5_s.detach()])
+            assert ev_w[0].shape == ((b, min(rel_w.max_det, n_p35), 7) if e2e_mode else (b, 13, n_p35))
+            fz_w = copy.deepcopy(rel_w).eval()
+            fz_w.end2end = e2e_mode
+            for sm in fz_w.modules():
+                if hasattr(sm, "fuse") and sm is not fz_w:
+                    sm.fuse()
+            fz_w.fuse()
+            ev_fz = fz_w([fp3_s.detach(), fp4_s.detach(), fp5_s.detach()])
+            assert ev_fz[0].shape == ((b, min(fz_w.max_det, n_p35), 7) if e2e_mode else (b, 13, n_p35))
+
+    # Neighbor geometry selectivity check on OGCOBB26: twin (same box) suppressed, adjacent distinct box preserved
+    ogc.eval()
+    z_syn = [torch.full((1, 8, 4, 4), -2.0), torch.full((1, 8, 2, 2), -2.0), torch.full((1, 8, 1, 1), -2.0)]
+    z_syn[0][0, 0, 1, 1] = 1.0  # anchor u
+    z_syn[0][0, 0, 1, 2] = 4.0  # dominant neighbor v
+    b_twin = [torch.zeros((1, 4, 4, 5)), torch.zeros((1, 2, 2, 5)), torch.zeros((1, 1, 1, 5))]
+    b_twin[0][0, 1, 1] = torch.tensor([12.0, 12.0, 6.0, 6.0, 0.0])
+    b_twin[0][0, 1, 2] = torch.tensor([12.0, 12.0, 6.0, 6.0, 0.0])  # exact overlap -> twin
+    with torch.no_grad():
+        zn_tw, bn_tw, vn_tw = ogc._gather_nbrs(z_syn, b_twin, 0)
+        w_tw = (aligned_probiou_fp32(b_twin[0].unsqueeze(1).expand_as(bn_tw), bn_tw) * vn_tw.squeeze(1)).unsqueeze(1)
+        dom_tw = float((w_tw * F.relu(zn_tw - z_syn[0].unsqueeze(2))).amax(dim=2)[0, 0, 1, 1].item())
+        b_adj = [torch.zeros((1, 4, 4, 5)), torch.zeros((1, 2, 2, 5)), torch.zeros((1, 1, 1, 5))]
+        b_adj[0][0, 1, 1] = torch.tensor([12.0, 12.0, 3.0, 3.0, 0.0])
+        b_adj[0][0, 1, 2] = torch.tensor([20.0, 12.0, 3.0, 3.0, 0.0])  # disjoint 8px away
+        zn_ad, bn_ad, vn_ad = ogc._gather_nbrs(z_syn, b_adj, 0)
+        w_ad = (aligned_probiou_fp32(b_adj[0].unsqueeze(1).expand_as(bn_ad), bn_ad) * vn_ad.squeeze(1)).unsqueeze(1)
+        dom_ad = float((w_ad * F.relu(zn_ad - z_syn[0].unsqueeze(2))).amax(dim=2)[0, 0, 1, 1].item())
+    assert dom_tw > 2.9 and dom_ad < 1e-3, f"Expected twin dom>2.9 & adjacent <1e-3, got {dom_tw}, {dom_ad}"
+
     print(
         f"Q1_STEP2_MODULES SELF-TEST PASSED: patch_dense_max_err={max_eq_err:.2e}, "
-        f"rbox_3d_bit_exact=True, o2o_detach_isolated=True, pickle+fuse+e2e/nms=3/3"
+        f"rbox_3d_bit_exact=True, o2o_detach_isolated=True, pickle+fuse+e2e/nms=5/5, "
+        f"ogc_twin_dom={dom_tw:.2f}_vs_adj={dom_ad:.2e}"
     )
 
 
