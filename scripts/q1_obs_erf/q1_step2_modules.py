@@ -806,6 +806,38 @@ def d4_self_geom_features_fp32(box_px: torch.Tensor, anc_px: torch.Tensor, strid
         return torch.stack([dx, dy, log_area, log_ar, q_cos, q_sin], dim=1)
 
 
+def true_d4_self_geom_features_fp32(box_px: torch.Tensor, anc_px: torch.Tensor, stride_val: float) -> torch.Tensor:
+    """Compute exact D_4- and OBB-swap-invariant self-geometry `(B, 6, H, W)` in FP32."""
+    with torch.amp.autocast(device_type=box_px.device.type, enabled=False):
+        b = box_px.detach().float()
+        anc = anc_px.float()
+        s = max(float(stride_val), 1.0)
+        dx_px = (b[..., 0] - anc[..., 0]).clamp(-64.0, 64.0)
+        dy_px = (b[..., 1] - anc[..., 1]).clamp(-64.0, 64.0)
+        r_stride = torch.sqrt(dx_px * dx_px + dy_px * dy_px + 1e-8) / s
+
+        wc = b[..., 2].clamp(min=0.5)
+        hc = b[..., 3].clamp(min=0.5)
+        th = b[..., 4]
+        ct, st = torch.cos(th), torch.sin(th)
+        u_par = (dx_px * ct + dy_px * st) / (0.5 * wc)
+        u_perp = (-dx_px * st + dy_px * ct) / (0.5 * hc)
+        log_mahal = 0.5 * torch.log1p(u_par * u_par + u_perp * u_perp)
+
+        log_area = 0.5 * torch.log((wc * hc) / (s * s))
+        log_ar = torch.log(torch.maximum(wc, hc) / torch.minimum(wc, hc))
+
+        w2, h2 = wc * wc, hc * hc
+        aniso = (w2 - h2) / (w2 + h2 + 1e-6)
+        denom = dx_px * dx_px + dy_px * dy_px + s * s
+        q_coupled = aniso * (
+            (dx_px * dx_px - dy_px * dy_px) * torch.cos(2.0 * th)
+            + 2.0 * dx_px * dy_px * torch.sin(2.0 * th)
+        ) / denom
+        q_lattice = (aniso * aniso) * torch.cos(4.0 * th)
+        return torch.stack([r_stride, log_mahal, log_area, log_ar, q_coupled, q_lattice], dim=1)
+
+
 def _decode_level_boxes_detached(
     base_head: nn.Module,
     box_l: torch.Tensor,
@@ -1131,6 +1163,74 @@ class OGCOBB26(_BaseThreeScaleOBB26Wrapper):
         return refined
 
 
+class ScaleConditionedOGCOBB26(_BaseThreeScaleOBB26Wrapper):
+    """Scale-Conditioned True-D4 OGC-O2O on OBB26's detached one2one branch."""
+
+    def __init__(self, base_head: nn.Module, init_alpha: float = 0.15):
+        super().__init__(base_head)
+        geom_out = nn.Conv2d(16, self.nc, kernel_size=1, bias=True)
+        nn.init.zeros_(geom_out.weight)
+        nn.init.zeros_(geom_out.bias)
+        self.geom_mlp = nn.Sequential(
+            nn.Conv2d(6, 16, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            geom_out,
+        )
+        comp_out = nn.Conv2d(16, 1, kernel_size=1, bias=True)
+        nn.init.zeros_(comp_out.weight)
+        nn.init.zeros_(comp_out.bias)
+        self.comp_mlp = nn.Sequential(
+            nn.Conv2d(4, 16, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            comp_out,
+        )
+        init_raw = math.log(math.expm1(max(float(init_alpha), 1e-3)))
+        self.alpha_raw = nn.Parameter(torch.tensor(init_raw, dtype=torch.float32))
+
+    def _refine_one2one(self, o2o: Dict[str, Any], feats: List[torch.Tensor]) -> Dict[str, Any]:
+        bs = feats[0].shape[0]
+        sizes = [(int(f.shape[2]), int(f.shape[3])) for f in feats]
+        counts = [h * w for h, w in sizes]
+
+        bx_chunks = o2o["boxes"].split(counts, dim=2)
+        z_chunks = o2o["scores"].split(counts, dim=2)
+        an_chunks = o2o["angle"].split(counts, dim=2)
+
+        z_maps = [zc.float().view(bs, self.nc, h, w) for zc, (h, w) in zip(z_chunks, sizes)]
+        box_maps, anc_maps = [], []
+        for lvl, ((h, w), bc, ac) in enumerate(zip(sizes, bx_chunks, an_chunks)):
+            s_val = float(self.stride[lvl].item()) if torch.is_tensor(self.stride) else float(8 * (2 ** lvl))
+            obb_px, anc_px = _decode_level_boxes_detached(
+                self.base_head, bc.view(bs, -1, h, w), ac.view(bs, 1, h, w), s_val
+            )
+            box_maps.append(obb_px)
+            anc_maps.append((anc_px, s_val))
+
+        alpha = F.softplus(self.alpha_raw).to(device=z_maps[0].device, dtype=torch.float32)
+        out_scores = []
+        orig_dtype = o2o["scores"].dtype
+        for lvl, ((h, w), z_u, b_u) in enumerate(zip(sizes, z_maps, box_maps)):
+            z_nbrs, b_nbrs, v_nbrs = OGCOBB26._gather_nbrs(z_maps, box_maps, lvl)
+            w_uv = aligned_probiou_fp32(b_u.unsqueeze(1).expand_as(b_nbrs), b_nbrs) * v_nbrs.squeeze(1)
+            w_c = w_uv.unsqueeze(1)
+            m_dom = (w_c * F.relu(z_nbrs - z_u.unsqueeze(2))).amax(dim=2)
+            m_peer = (w_c * z_nbrs.sigmoid()).amax(dim=2)
+
+            anc_px, s_val = anc_maps[lvl]
+            phi = true_d4_self_geom_features_fp32(b_u, anc_px, s_val)
+            log_a = phi[:, 2:3].expand(bs, self.nc, h, w)
+            with torch.amp.autocast(device_type=z_u.device.type, enabled=False):
+                delta_geom = self.geom_mlp(phi)
+                comp_in = torch.stack([z_u.sigmoid(), m_dom, m_peer, log_a], dim=2).reshape(bs * self.nc, 4, h, w)
+                delta_comp = self.comp_mlp(comp_in).view(bs, self.nc, h, w)
+                z_ref = z_u - alpha * m_dom + delta_comp + delta_geom
+            out_scores.append(z_ref.to(orig_dtype).reshape(bs, self.nc, h * w))
+
+        refined = dict(o2o)
+        refined["scores"] = torch.cat(out_scores, dim=2)
+        return refined
+
+
 def register_step2_modules_in_ultralytics():
     """Expose Step-2/3 wrapper classes to ultralytics namespaces for safe checkpoint unpickling."""
     try:
@@ -1145,6 +1245,7 @@ def register_step2_modules_in_ultralytics():
             _BaseThreeScaleOBB26Wrapper,
             DeFCN3DMFOBB26,
             OGCOBB26,
+            ScaleConditionedOGCOBB26,
         ):
             setattr(um, cls.__name__, cls)
             ut.__dict__[cls.__name__] = cls
@@ -1365,10 +1466,11 @@ def self_test():
 
     defcn = DeFCN3DMFOBB26(copy.deepcopy(base)).train()
     ogc = OGCOBB26(copy.deepcopy(base)).train()
+    sc_ogc = ScaleConditionedOGCOBB26(copy.deepcopy(base)).train()
     fp3_s = torch.randn((b, c3, h3, w3), requires_grad=True)
     fp4_s = torch.randn((b, c3, h3 // 2, w3 // 2), requires_grad=True)
     fp5_s = torch.randn((b, c3, h3 // 4, w3 // 4), requires_grad=True)
-    for m_w in (defcn, ogc):
+    for m_w in (defcn, ogc, sc_ogc):
         fp3_s.grad = fp4_s.grad = fp5_s.grad = None
         m_w.zero_grad(set_to_none=True)
         out_w = m_w([fp3_s, fp4_s, fp5_s])
@@ -1394,6 +1496,37 @@ def self_test():
             ev_fz = fz_w([fp3_s.detach(), fp4_s.detach(), fp5_s.detach()])
             assert ev_fz[0].shape == ((b, min(fz_w.max_det, n_p35), 7) if e2e_mode else (b, 13, n_p35))
 
+    # Exact 32/32 D_4 x OBB-swap invariance at non-zero offset (dx=3.5, dy=-2.1)
+    dx0, dy0, w0, h0, th0 = 3.5, -2.1, 14.0, 4.0, 0.37
+    phi_ref = true_d4_self_geom_features_fp32(
+        torch.tensor([[[[100.0 + dx0, 120.0 + dy0, w0, h0, th0]]]], dtype=torch.float32),
+        anc_one.view(1, 1, 2),
+        8.0,
+    )
+    max_d4_err = 0.0
+    for flip_x in (False, True):
+        dx_f = -dx0 if flip_x else dx0
+        dy_f = dy0
+        th_f = -th0 if flip_x else th0
+        for k_rot in range(4):
+            dx_r, dy_r, th_r = dx_f, dy_f, th_f
+            for _ in range(k_rot):
+                dx_r, dy_r, th_r = -dy_r, dx_r, th_r + math.pi * 0.5
+            for sw_w, sw_h, d_th in (
+                (w0, h0, 0.0),
+                (h0, w0, math.pi * 0.5),
+                (w0, h0, math.pi),
+                (h0, w0, -math.pi * 0.5),
+            ):
+                phi_t = true_d4_self_geom_features_fp32(
+                    torch.tensor([[[[100.0 + dx_r, 120.0 + dy_r, sw_w, sw_h, th_r + d_th]]]], dtype=torch.float32),
+                    anc_one.view(1, 1, 2),
+                    8.0,
+                )
+                err = float((phi_t - phi_ref).abs().max().item())
+                max_d4_err = max(max_d4_err, err)
+                assert err < 1e-5, f"D4xOBB symmetry failed flip={flip_x}, rot={k_rot}, dth={d_th}: err={err}"
+
     # Neighbor geometry selectivity check on OGCOBB26: twin (same box) suppressed, adjacent distinct box preserved
     ogc.eval()
     z_syn = [torch.full((1, 8, 4, 4), -2.0), torch.full((1, 8, 2, 2), -2.0), torch.full((1, 8, 1, 1), -2.0)]
@@ -1416,8 +1549,8 @@ def self_test():
 
     print(
         f"Q1_STEP2_MODULES SELF-TEST PASSED: patch_dense_max_err={max_eq_err:.2e}, "
-        f"rbox_3d_bit_exact=True, o2o_detach_isolated=True, pickle+fuse+e2e/nms=5/5, "
-        f"ogc_twin_dom={dom_tw:.2f}_vs_adj={dom_ad:.2e}"
+        f"rbox_3d_bit_exact=True, o2o_detach_isolated=True, pickle+fuse+e2e/nms=6/6, "
+        f"d4_32way_max_err={max_d4_err:.2e}, ogc_twin_dom={dom_tw:.2f}_vs_adj={dom_ad:.2e}"
     )
 
 

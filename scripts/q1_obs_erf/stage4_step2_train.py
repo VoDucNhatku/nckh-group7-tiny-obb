@@ -46,6 +46,7 @@ from q1_step2_modules import (
     DenseP2OBB26,
     OGCOBB26,
     P2FeatOBB26,
+    ScaleConditionedOGCOBB26,
     SplitRoutedOBB26,
     clone_obb26_to_4scale,
     points_in_rboxes_3d_safe,
@@ -65,6 +66,10 @@ ALL_STEP2_ARMS = (
     "OGC_O2O",
     "C0_NearSoft",
     "OGC_NearSoft",
+    "OGC_NearSoft_Iso",
+    "OGC_ScaleNS_Iso",
+    "SCOGC_ScaleNS_Iso",
+    "C0_ScaleNS_Iso",
 )
 
 
@@ -89,15 +94,19 @@ def get_step2_spec(arm: str) -> Dict[str, Any]:
                 "hsv_v": 0.4,
             },
         },
-        "P2_feat":      {"arch": "p2_feat",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 13125, "recipe_overrides": {}},
-        "Dense_P2":     {"arch": "dense_p2",   "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 53125, "recipe_overrides": {}},
-        "C0_hires1120": {"arch": "c0",         "imgsz": 1120, "batch": 8,  "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 25725, "recipe_overrides": {}},
-        "SRO2O_k768":   {"arch": "sro2o",      "imgsz": 800,  "batch": 16, "top_k": 768, "lambda_split": 1.0, "near_neg_weight": 1.0, "n_anchors": 16197, "recipe_overrides": {}},
-        "SRO2O_k512":   {"arch": "sro2o",      "imgsz": 800,  "batch": 16, "top_k": 512, "lambda_split": 1.0, "near_neg_weight": 1.0, "n_anchors": 15173, "recipe_overrides": {}},
-        "DeFCN_3DMF":   {"arch": "defcn_3dmf", "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 13125, "recipe_overrides": {}},
-        "OGC_O2O":      {"arch": "ogc_o2o",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 13125, "recipe_overrides": {}},
-        "C0_NearSoft":  {"arch": "c0",         "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "n_anchors": 13125, "recipe_overrides": {}},
-        "OGC_NearSoft": {"arch": "ogc_o2o",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "n_anchors": 13125, "recipe_overrides": {}},
+        "P2_feat":           {"arch": "p2_feat",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 13125, "recipe_overrides": {}},
+        "Dense_P2":          {"arch": "dense_p2",   "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 53125, "recipe_overrides": {}},
+        "C0_hires1120":      {"arch": "c0",         "imgsz": 1120, "batch": 8,  "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 25725, "recipe_overrides": {}},
+        "SRO2O_k768":        {"arch": "sro2o",      "imgsz": 800,  "batch": 16, "top_k": 768, "lambda_split": 1.0, "near_neg_weight": 1.0, "n_anchors": 16197, "recipe_overrides": {}},
+        "SRO2O_k512":        {"arch": "sro2o",      "imgsz": 800,  "batch": 16, "top_k": 512, "lambda_split": 1.0, "near_neg_weight": 1.0, "n_anchors": 15173, "recipe_overrides": {}},
+        "DeFCN_3DMF":        {"arch": "defcn_3dmf", "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 13125, "recipe_overrides": {}},
+        "OGC_O2O":           {"arch": "ogc_o2o",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "n_anchors": 13125, "recipe_overrides": {}},
+        "C0_NearSoft":       {"arch": "c0",         "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "n_anchors": 13125, "recipe_overrides": {}},
+        "OGC_NearSoft":      {"arch": "ogc_o2o",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "n_anchors": 13125, "recipe_overrides": {}},
+        "OGC_NearSoft_Iso":  {"arch": "ogc_o2o",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "near_soft_mode": "fixed16",     "iso_trunk": True, "n_anchors": 13125, "recipe_overrides": {}},
+        "OGC_ScaleNS_Iso":   {"arch": "ogc_o2o",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "near_soft_mode": "scale_clamp", "iso_trunk": True, "n_anchors": 13125, "recipe_overrides": {}},
+        "SCOGC_ScaleNS_Iso": {"arch": "sc_ogc_o2o", "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "near_soft_mode": "scale_clamp", "iso_trunk": True, "n_anchors": 13125, "recipe_overrides": {}},
+        "C0_ScaleNS_Iso":    {"arch": "c0",         "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "near_soft_mode": "scale_clamp", "iso_trunk": True, "n_anchors": 13125, "recipe_overrides": {}},
     }
     if arm not in specs:
         raise ValueError(f"Unknown Step-2 arm: {arm}")
@@ -213,11 +222,40 @@ def install_step2_assigner_patch():
     return restore
 
 
+def split_step2_shared_vs_o2o_params(model: nn.Module) -> Tuple[List[nn.Parameter], List[nn.Parameter]]:
+    """Partition unique model parameters into shared trunk+o2m vs isolated one2one+competition heads."""
+    shared_params: List[nn.Parameter] = []
+    o2o_params: List[nn.Parameter] = []
+    seen = set()
+    o2o_Exact = ("geom_mlp", "comp_mlp", "alpha_raw", "refiners", "sparse_o2o")
+    for name, p in model.named_parameters():
+        pid = id(p)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        segs = name.split(".")
+        if any(seg.startswith("one2one_") or seg in o2o_Exact for seg in segs):
+            o2o_params.append(p)
+        else:
+            shared_params.append(p)
+    assert len(shared_params) + len(o2o_params) == len(seen)
+    return shared_params, o2o_params
+
+
+def clip_step2_decoupled_grad_norm_(model: nn.Module, max_norm: float = 10.0) -> Tuple[float, float]:
+    """Clip shared trunk+o2m gradients and o2o gradients independently so o2o never throttles trunk."""
+    sh_p, o2o_p = split_step2_shared_vs_o2o_params(model)
+    sh_n = float(torch.nn.utils.clip_grad_norm_(sh_p, max_norm=max_norm).item()) if sh_p else 0.0
+    o2o_n = float(torch.nn.utils.clip_grad_norm_(o2o_p, max_norm=max_norm).item()) if o2o_p else 0.0
+    return sh_n, o2o_n
+
+
 def install_step2_criterion_patch(
     step2_e2e_cls,
     lambda_split: float,
     diag_state: Optional[dict],
     near_neg_weight: float = 1.0,
+    near_soft_mode: str = "fixed16",
 ):
     """Patch OBBModel.init_criterion at class level so ModelEMA/checkpoint serialization holds zero lambdas."""
     from ultralytics.nn.tasks import OBBModel
@@ -230,6 +268,7 @@ def install_step2_criterion_patch(
             lambda_split=lambda_split,
             diag_state=diag_state,
             near_neg_weight=near_neg_weight,
+            near_soft_mode=near_soft_mode,
         )
 
     OBBModel.init_criterion = patched_init_criterion
@@ -254,11 +293,13 @@ def _build_step2_loss_classes():
             lambda_split: float = 0.0,
             diag_state: Optional[dict] = None,
             near_neg_weight: float = 1.0,
+            near_soft_mode: str = "fixed16",
         ):
             super().__init__(model, tal_topk=tal_topk, tal_topk2=tal_topk2)
             self.lambda_split = float(lambda_split)
             self.diag_state = diag_state
             self.near_neg_weight = float(near_neg_weight)
+            self.near_soft_mode = str(near_soft_mode)
             self.branch_role = "o2o" if tal_topk2 is not None else "o2m"
             self.last_split_loss_scaled: Optional[torch.Tensor] = None
 
@@ -355,7 +396,13 @@ def _build_step2_loss_classes():
                 with torch.no_grad():
                     gt_a2 = gt_bboxes.clone()
                     small_m = (gt_a2[..., 2:4] < 16.0) & mask_gt.bool()
-                    gt_a2[..., 2:4] = torch.where(small_m, torch.full_like(gt_a2[..., 2:4], 16.0), gt_a2[..., 2:4])
+                    if self.near_soft_mode == "scale_clamp":
+                        soft_wh = (2.0 * gt_a2[..., 2:4]).clamp(min=8.0, max=16.0)
+                    elif self.near_soft_mode == "fixed16":
+                        soft_wh = torch.full_like(gt_a2[..., 2:4], 16.0)
+                    else:
+                        raise ValueError(f"Unknown near_soft_mode: {self.near_soft_mode}")
+                    gt_a2[..., 2:4] = torch.where(small_m, soft_wh, gt_a2[..., 2:4])
                     in_a2 = points_in_rboxes_3d_safe(anc_px, gt_a2) & mask_gt.squeeze(-1).bool().unsqueeze(-1)
                     cls_long = gt_labels.squeeze(-1).long()
                     valid_m = mask_gt.squeeze(-1).bool()
@@ -424,15 +471,18 @@ def _build_step2_loss_classes():
             lambda_split: float = 0.0,
             diag_state: Optional[dict] = None,
             near_neg_weight: float = 1.0,
+            near_soft_mode: str = "fixed16",
         ):
             super().__init__(model, loss_fn=Step2OBBLoss)
             self.lambda_split = float(lambda_split)
             self.near_neg_weight = float(near_neg_weight)
             self.one2many.lambda_split = float(lambda_split)
             self.one2many.near_neg_weight = 1.0
+            self.one2many.near_soft_mode = "fixed16"
             self.one2many.diag_state = diag_state
             self.one2one.lambda_split = 0.0
             self.one2one.near_neg_weight = float(near_neg_weight)
+            self.one2one.near_soft_mode = str(near_soft_mode)
             self.one2one.diag_state = diag_state
 
         def __call__(self, preds, batch):
@@ -464,6 +514,11 @@ def attach_step2_architecture(model: nn.Module, arm: str, spec: Dict[str, Any]):
         return
     if arch == "ogc_o2o":
         new_head = OGCOBB26(base_head)
+        model.model[-1] = new_head
+        model.stride = new_head.stride
+        return
+    if arch == "sc_ogc_o2o":
+        new_head = ScaleConditionedOGCOBB26(base_head)
         model.model[-1] = new_head
         model.stride = new_head.stride
         return
@@ -741,6 +796,7 @@ def smoke_cuda(args):
             spec["lambda_split"],
             diag_st,
             near_neg_weight=float(spec.get("near_neg_weight", 1.0)),
+            near_soft_mode=str(spec.get("near_soft_mode", "fixed16")),
         )
         try:
             opt = torch.optim.SGD([p for p in net.parameters() if p.requires_grad], lr=1e-4)
@@ -753,6 +809,9 @@ def smoke_cuda(args):
             assert isinstance(loss_items, dict) and loss.ndim == 1, f"Bad loss tuple on {arm}: {loss.shape}, {type(loss_items)}"
             assert torch.isfinite(loss).all(), f"Non-finite loss on {arm}"
             loss.sum().backward()
+            if spec.get("iso_trunk", False):
+                sh_n, o2o_n = clip_step2_decoupled_grad_norm_(net, max_norm=10.0)
+                assert math.isfinite(sh_n) and math.isfinite(o2o_n), f"Non-finite clipped norms on {arm}: {sh_n}, {o2o_n}"
             opt.step()
             ema.update(net)
 
@@ -1028,6 +1087,45 @@ def self_test():
         cls_far_05 = float(l_soft.loss(fp_far, fb)[0][1].item())
         assert abs(cls_far_10 - cls_far_05) < 1e-6, (cls_far_10, cls_far_05)
         assert abs(cls_near_05 - 0.5 * cls_near_10) < 1e-5, (cls_near_10, cls_near_05)
+
+        # 5. ScaleNearSoft check: 4x4 vt GT softens |dx|=3 (inside 8x8) while keeping |dx|=6 at weight 1.0; 10x10 t GT softens |dx|=6
+        l_sc = S2Loss_n(nn.Linear(1, 1), tal_topk=7, tal_topk2=1, near_neg_weight=0.5, near_soft_mode="scale_clamp")
+        anc_vt = torch.tensor([[[16.0, 16.0], [19.0, 16.0], [22.0, 16.0]]], dtype=torch.float32)  # dx=0, dx=3, dx=6
+        fb_vt = {"img": torch.zeros((1, 3, 32, 32)), "batch_idx": torch.tensor([0.0]), "cls": torch.tensor([[0.0]]), "bboxes": torch.tensor([[0.5, 0.5, 0.125, 0.125, 0.0]])}  # 4x4 px
+        fb_t = {"img": torch.zeros((1, 3, 32, 32)), "batch_idx": torch.tensor([0.0]), "cls": torch.tensor([[0.0]]), "bboxes": torch.tensor([[0.5, 0.5, 0.3125, 0.3125, 0.0]])}  # 10x10 px
+        sc_d3 = torch.full((1, 8, 3), -30.0); sc_d3[0, 0, 0] = 30.0; sc_d3[0, 0, 1] = 2.0
+        sc_d6 = torch.full((1, 8, 3), -30.0); sc_d6[0, 0, 0] = 30.0; sc_d6[0, 0, 2] = 2.0
+        fp_vt_d3 = {"boxes": bx_n, "scores": sc_d3, "angle": an_n, "feats": [torch.zeros((1, 8, 4, 4))], "custom_anchors": anc_vt, "custom_strides": st3}
+        fp_vt_d6 = {"boxes": bx_n, "scores": sc_d6, "angle": an_n, "feats": [torch.zeros((1, 8, 4, 4))], "custom_anchors": anc_vt, "custom_strides": st3}
+        vt_d3_10 = float(l_full.loss(fp_vt_d3, fb_vt)[0][1].item())
+        vt_d3_sc = float(l_sc.loss(fp_vt_d3, fb_vt)[0][1].item())
+        vt_d6_10 = float(l_full.loss(fp_vt_d6, fb_vt)[0][1].item())
+        vt_d6_sc = float(l_sc.loss(fp_vt_d6, fb_vt)[0][1].item())
+        vt_d6_fx = float(l_soft.loss(fp_vt_d6, fb_vt)[0][1].item())
+        t_d6_sc = float(l_sc.loss(fp_vt_d6, fb_t)[0][1].item())
+        assert abs(vt_d3_sc - 0.5 * vt_d3_10) < 1e-5, (vt_d3_sc, vt_d3_10)
+        assert abs(vt_d6_sc - vt_d6_10) < 1e-6 and abs(vt_d6_fx - 0.5 * vt_d6_10) < 1e-5, (vt_d6_sc, vt_d6_fx, vt_d6_10)
+        assert abs(t_d6_sc - 0.5 * vt_d6_10) < 1e-5, (t_d6_sc, vt_d6_10)
+
+        # 6. Decoupled clipping invariance: scaling o2o grads by 1000x leaves clipped shared_params grads bit-exact
+        from q1_step2_modules import _MockBaseOBB26
+        m_clip_a = nn.ModuleDict({"trunk": nn.Conv2d(3, 64, 1), "head": ScaleConditionedOGCOBB26(_MockBaseOBB26(nc=8, c3=64))})
+        m_clip_b = copy.deepcopy(m_clip_a)
+        sh_a, o2o_a = split_step2_shared_vs_o2o_params(m_clip_a)
+        sh_b, o2o_b = split_step2_shared_vs_o2o_params(m_clip_b)
+        assert len(sh_a) > 0 and len(o2o_a) > 0
+        torch.manual_seed(7)
+        for pa, pb in zip(sh_a, sh_b):
+            g = torch.randn_like(pa) * 5.0
+            pa.grad = g.clone()
+            pb.grad = g.clone()
+        for pa, pb in zip(o2o_a, o2o_b):
+            g = torch.randn_like(pa) * 0.2
+            pa.grad = g.clone()
+            pb.grad = (g * 1000.0).clone()
+        clip_step2_decoupled_grad_norm_(m_clip_a, max_norm=10.0)
+        clip_step2_decoupled_grad_norm_(m_clip_b, max_norm=10.0)
+        assert all(torch.equal(pa.grad, pb.grad) for pa, pb in zip(sh_a, sh_b)), "Decoupled clipping leaked o2o grad scaling into shared trunk!"
     finally:
         for k, prev in saved_mods2.items():
             if prev is None:
@@ -1035,7 +1133,7 @@ def self_test():
             else:
                 sys.modules[k] = prev
 
-    print(f"STAGE4_STEP2_TRAIN SELF-TEST PASSED: specs({len(ALL_STEP2_ARMS)}), split_target_large_ignored, router_recall_hit_and_miss, loss_contract_cpu, nearsoft_ok")
+    print(f"STAGE4_STEP2_TRAIN SELF-TEST PASSED: specs({len(ALL_STEP2_ARMS)}), split_target_large_ignored, router_recall_hit_and_miss, loss_contract_cpu, nearsoft_ok, scalens_ok, decoupled_clip_bit_exact")
 
 
 def main():
@@ -1101,7 +1199,17 @@ def main():
     )
     recipe.update(spec.get("recipe_overrides", {}))
 
-    diag_state = {"batches": 0, "o2o_pos": 0, "o2o_p2_pos": 0, "router_batches": 0, "router_rec_sum": 0.0, "split_loss_sum": 0.0}
+    diag_state = {
+        "batches": 0,
+        "o2o_pos": 0,
+        "o2o_p2_pos": 0,
+        "router_batches": 0,
+        "router_rec_sum": 0.0,
+        "split_loss_sum": 0.0,
+        "clip_steps": 0,
+        "clip_sh_sum": 0.0,
+        "clip_o2o_sum": 0.0,
+    }
     runtime_checks: Dict[str, Any] = {
         "backbone_0_10_pre_sha256": None,
         "backbone_0_10_post_sha256": None,
@@ -1126,14 +1234,34 @@ def main():
             model = super().get_model(cfg=cfg, weights=None, verbose=verbose)
             model.load(coco_src_shared.model)
             bb_pre = hash_backbone_0_to_10(model)
-            attach_step2_architecture(model, a.arm, spec)
+            if spec.get("iso_trunk", False):
+                rng_devs = [0] if torch.cuda.is_available() else []
+                with torch.random.fork_rng(devices=rng_devs):
+                    attach_step2_architecture(model, a.arm, spec)
+                    cost = measure_model_cost(model, imgsz=spec["imgsz"])
+            else:
+                attach_step2_architecture(model, a.arm, spec)
+                cost = measure_model_cost(model, imgsz=spec["imgsz"])
             bb_post = hash_backbone_0_to_10(model)
             assert bb_pre == bb_post, f"Backbone[0..10] init mismatch after attach on {a.arm}!"
             runtime_checks["backbone_0_10_pre_sha256"] = bb_pre
             runtime_checks["backbone_0_10_post_sha256"] = bb_post
-            cost = measure_model_cost(model, imgsz=spec["imgsz"])
             runtime_checks.update(cost)
             return model
+
+        def optimizer_step(self):
+            if not spec.get("iso_trunk", False):
+                return super().optimizer_step()
+            self.scaler.unscale_(self.optimizer)
+            sh_n, o2o_n = clip_step2_decoupled_grad_norm_(self.model, max_norm=10.0)
+            diag_state["clip_steps"] += 1
+            diag_state["clip_sh_sum"] += sh_n
+            diag_state["clip_o2o_sum"] += o2o_n
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            self.optimizer.zero_grad()
+            if self.ema:
+                self.ema.update(self.model)
 
     def on_train_start(trainer):
         nc_act = int(trainer.model.nc)
@@ -1155,12 +1283,15 @@ def main():
         nb = max(diag_state["batches"], 1)
         rb = max(diag_state["router_batches"], 1)
         n_pos = diag_state["o2o_pos"]
+        cs = diag_state["clip_steps"]
         rec = {
             "epoch": ep,
             "mean_o2o_pos": round(n_pos / nb, 3),
             "frac_p2_o2o_pos": round(diag_state["o2o_p2_pos"] / max(n_pos, 1), 4),
             "router_gt_recall_train": round(diag_state["router_rec_sum"] / rb, 4) if diag_state["router_batches"] else None,
             "mean_split_loss": round(diag_state.get("split_loss_sum", 0.0) / rb, 5) if diag_state["router_batches"] else None,
+            "mean_clip_sh": round(diag_state["clip_sh_sum"] / cs, 4) if cs > 0 else None,
+            "mean_clip_o2o": round(diag_state["clip_o2o_sum"] / cs, 4) if cs > 0 else None,
         }
         with open(diag_log, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
@@ -1189,6 +1320,7 @@ def main():
         spec["lambda_split"],
         diag_state,
         near_neg_weight=float(spec.get("near_neg_weight", 1.0)),
+        near_soft_mode=str(spec.get("near_soft_mode", "fixed16")),
     )
     trainer = Step2OBBTrainer(overrides=recipe)
     trainer.add_callback("on_train_start", on_train_start)
