@@ -787,7 +787,7 @@ def aligned_probiou_fp32(obb1: torch.Tensor, obb2: torch.Tensor, eps: float = 1e
 
 
 def d4_self_geom_features_fp32(box_px: torch.Tensor, anc_px: torch.Tensor, stride_val: float) -> torch.Tensor:
-    """Compute D_4-invariant self-geometry descriptor `(B, 6, H, W)` from detached `(B, H, W, 5)` pixel boxes."""
+    """Compute OBB-swap-invariant directional self-geometry descriptor `(B, 6, H, W)` from detached `(B, H, W, 5)` pixel boxes."""
     with torch.amp.autocast(device_type=box_px.device.type, enabled=False):
         b = box_px.detach().float()
         anc = anc_px.float()

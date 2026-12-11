@@ -1,0 +1,52 @@
+{
+  "arm": "C0_ScaleNS_Iso",
+  "spec": {
+    "arch": "c0",
+    "imgsz": 800,
+    "batch": 16,
+    "top_k": 0,
+    "lambda_split": 0.0,
+    "near_neg_weight": 0.5,
+    "near_soft_mode": "scale_clamp",
+    "iso_trunk": true,
+    "n_anchors": 13125,
+    "recipe_overrides": {}
+  },
+  "seed": 29,
+  "epochs": 24,
+  "train_complete": true,
+  "eval_complete": true,
+  "complete": true,
+  "backbone_0_10_init_sha256": "327306c5b895d5f77084d9adff077e7eabf9057f98e1a4009037465695ab069f",
+  "n_params": 2650254,
+  "gflops_e2e": 8.79978,
+  "checkpoint_sha256": "251b0803f2635bfc82ba11559ca5e55d844cee2688e44a97dfa3004f2461d741",
+  "code_sha256": "3041f883014f6e7e179c7f5196a9513fd8b7ede10a0f983e6c571dbece3662b4",
+  "modules_sha256": "61ca27586f5a68dd9c71d69ea4d0e68b83e14331d29d14ea1c81dd06508c1da2",
+  "protocol_sha256": "2224b96d1bfc197cc85a3a8edcdb15f48e160256ad33688a96c33c83b1f26439",
+  "train_seconds": 4025.4,
+  "eval_timings": {
+    "e2e_sec": 42.05,
+    "nms_sec": 41.07
+  },
+  "eval_val": {
+    "e2e": {
+      "AP": 0.14017689087451732,
+      "AP50": 0.4231352994321092,
+      "AP75": 0.054085567658215636,
+      "AP_vt": 0.04892872459532705,
+      "AP_t": 0.1346707781098411,
+      "AP_s": 0.20068407416465783,
+      "AP_m": 0.3104396807120907
+    },
+    "nms": {
+      "AP": 0.1448142641233831,
+      "AP50": 0.44732647349782695,
+      "AP75": 0.06092249542565027,
+      "AP_vt": 0.04695529795506554,
+      "AP_t": 0.13726010936993904,
+      "AP_s": 0.20784761368393,
+      "AP_m": 0.363232846650563
+    }
+  }
+}

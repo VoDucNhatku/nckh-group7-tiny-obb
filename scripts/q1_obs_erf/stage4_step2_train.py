@@ -70,6 +70,8 @@ ALL_STEP2_ARMS = (
     "OGC_ScaleNS_Iso",
     "SCOGC_ScaleNS_Iso",
     "C0_ScaleNS_Iso",
+    "C0_Iso",
+    "OGC_O2O_Iso",
 )
 
 
@@ -107,6 +109,8 @@ def get_step2_spec(arm: str) -> Dict[str, Any]:
         "OGC_ScaleNS_Iso":   {"arch": "ogc_o2o",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "near_soft_mode": "scale_clamp", "iso_trunk": True, "n_anchors": 13125, "recipe_overrides": {}},
         "SCOGC_ScaleNS_Iso": {"arch": "sc_ogc_o2o", "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "near_soft_mode": "scale_clamp", "iso_trunk": True, "n_anchors": 13125, "recipe_overrides": {}},
         "C0_ScaleNS_Iso":    {"arch": "c0",         "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 0.5, "near_soft_mode": "scale_clamp", "iso_trunk": True, "n_anchors": 13125, "recipe_overrides": {}},
+        "C0_Iso":            {"arch": "c0",         "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "near_soft_mode": "fixed16",     "iso_trunk": True, "n_anchors": 13125, "recipe_overrides": {}},
+        "OGC_O2O_Iso":       {"arch": "ogc_o2o",    "imgsz": 800,  "batch": 16, "top_k": 0,   "lambda_split": 0.0, "near_neg_weight": 1.0, "near_soft_mode": "fixed16",     "iso_trunk": True, "n_anchors": 13125, "recipe_overrides": {}},
     }
     if arm not in specs:
         raise ValueError(f"Unknown Step-2 arm: {arm}")
@@ -611,6 +615,97 @@ def eval_val_step2(
     return res, timings
 
 
+def collect_hardware_provenance() -> Dict[str, Any]:
+    """Capture exact runtime hardware and library versions so cross-GPU runs are never conflated."""
+    gpu_name: Optional[str] = None
+    gpu_vram_gb: Optional[float] = None
+    if torch.cuda.is_available():
+        try:
+            gpu_name = str(torch.cuda.get_device_name(0))
+            gpu_vram_gb = round(float(torch.cuda.get_device_properties(0).total_memory) / 1e9, 2)
+        except Exception:
+            gpu_name = None
+            gpu_vram_gb = None
+    try:
+        import ultralytics
+
+        ultra_ver = str(getattr(ultralytics, "__version__", None))
+    except Exception:
+        ultra_ver = None
+    try:
+        cudnn_ver = int(torch.backends.cudnn.version()) if torch.backends.cudnn.is_available() else None
+    except Exception:
+        cudnn_ver = None
+    return {
+        "gpu_name": gpu_name,
+        "gpu_vram_gb": gpu_vram_gb,
+        "torch_version": str(torch.__version__),
+        "cuda_version": str(torch.version.cuda) if getattr(torch.version, "cuda", None) is not None else None,
+        "cudnn_version": cudnn_ver,
+        "ultralytics_version": ultra_ver,
+    }
+
+
+def validate_gpu_name_guard(gpu_name: Optional[str], require_substr: str) -> None:
+    """Fail fast if `--require-gpu-substr` is set and the attached CUDA device does not match."""
+    req = str(require_substr or "").strip()
+    if not req:
+        return
+    if not gpu_name or req.lower() not in gpu_name.lower():
+        raise RuntimeError(f"GPU mismatch: expected device containing {req!r}, got {gpu_name!r}")
+
+
+def benchmark_latency_step2(
+    weights: Path,
+    val_images: Path,
+    eval_imgsz: int,
+    exclude_stems: set,
+    warmup: int = 15,
+    timed: int = 60,
+) -> Dict[str, Any]:
+    """Measure batch=1 CUDA inference + postprocess latency (mean/p50/p95 ms and FPS) on real val images."""
+    from PIL import Image
+    from ultralytics import YOLO
+
+    register_step2_modules_in_ultralytics()
+    assert torch.cuda.is_available(), "CUDA GPU required for latency benchmark"
+    cand_paths = [vp for vp in sorted(Path(val_images).glob("*.png")) if vp.stem not in exclude_stems]
+    assert len(cand_paths) > 0, f"No non-excluded val PNGs found in {val_images}"
+    max_load = min(len(cand_paths), max(int(warmup), int(timed), 1))
+    imgs_bgr = [np.asarray(Image.open(vp).convert("RGB"))[:, :, ::-1].copy() for vp in cand_paths[:max_load]]
+
+    out: Dict[str, Any] = {}
+    for head in ("e2e", "nms"):
+        nms_flag = head == "nms"
+        y_lat = YOLO(str(weights))
+        with torch.no_grad():
+            for wi in range(int(warmup)):
+                im = imgs_bgr[wi % len(imgs_bgr)]
+                y_lat.predict(im, imgsz=int(eval_imgsz), conf=0.001, nms=nms_flag, device=0, verbose=False)
+            torch.cuda.synchronize()
+            times_ms: List[float] = []
+            for ti in range(int(timed)):
+                im = imgs_bgr[ti % len(imgs_bgr)]
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                y_lat.predict(im, imgsz=int(eval_imgsz), conf=0.001, nms=nms_flag, device=0, verbose=False)
+                torch.cuda.synchronize()
+                times_ms.append((time.perf_counter() - t0) * 1000.0)
+        arr = np.asarray(times_ms, dtype=np.float64)
+        mean_ms = float(arr.mean())
+        out[head] = {
+            "mean_ms": round(mean_ms, 3),
+            "p50_ms": round(float(np.percentile(arr, 50.0)), 3),
+            "p95_ms": round(float(np.percentile(arr, 95.0)), 3),
+            "fps": round(1000.0 / max(mean_ms, 1e-6), 2),
+            "n_warmup": int(warmup),
+            "n_timed": int(timed),
+        }
+        del y_lat
+        torch.cuda.empty_cache()
+    return out
+
+
 def smoke_cuda(args):
     """G4 Live CUDA Preflight: Step2OBBLoss vs upstream v8OBBLoss parity + save/reload/eval on all Step-2 arms."""
     repo = Path(args.repo)
@@ -635,6 +730,9 @@ def smoke_cuda(args):
     register_step2_modules_in_ultralytics()
     assert ultralytics.__version__ == "8.4.174", f"Expected ultralytics==8.4.174, got {ultralytics.__version__}"
     assert torch.cuda.is_available(), "CUDA GPU required for --smoke-cuda"
+    hw = collect_hardware_provenance()
+    validate_gpu_name_guard(hw["gpu_name"], getattr(args, "require_gpu_substr", ""))
+    print("SMOKE_CUDA HARDWARE:", json.dumps(hw), flush=True)
 
     Step2OBBLoss, Step2E2ELoss = _build_step2_loss_classes()
     coco_src = YOLO("yolo26n.pt")
@@ -1126,6 +1224,21 @@ def self_test():
         clip_step2_decoupled_grad_norm_(m_clip_a, max_norm=10.0)
         clip_step2_decoupled_grad_norm_(m_clip_b, max_norm=10.0)
         assert all(torch.equal(pa.grad, pb.grad) for pa, pb in zip(sh_a, sh_b)), "Decoupled clipping leaked o2o grad scaling into shared trunk!"
+
+        # 7. G1/G2 hardware provenance & GPU guard verifier checks
+        for iso_arm in ("C0_Iso", "OGC_O2O_Iso"):
+            sp_iso = get_step2_spec(iso_arm)
+            assert sp_iso["iso_trunk"] is True and sp_iso["near_neg_weight"] == 1.0, (iso_arm, sp_iso)
+        hw_cpu = collect_hardware_provenance()
+        assert {"gpu_name", "gpu_vram_gb", "torch_version", "cuda_version", "cudnn_version", "ultralytics_version"}.issubset(hw_cpu.keys())
+        validate_gpu_name_guard("Tesla T4", "T4")
+        for bad_gpu in ("NVIDIA L4", None):
+            raised = False
+            try:
+                validate_gpu_name_guard(bad_gpu, "T4")
+            except RuntimeError:
+                raised = True
+            assert raised, f"validate_gpu_name_guard failed to reject {bad_gpu!r} for 'T4'"
     finally:
         for k, prev in saved_mods2.items():
             if prev is None:
@@ -1149,6 +1262,8 @@ def main():
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--smoke-cuda", action="store_true")
     p.add_argument("--smoke-arms", default="P2_feat,SRO2O_k768,Dense_P2,C0_hires1120")
+    p.add_argument("--require-gpu-substr", default="")
+    p.add_argument("--bench-latency", action="store_true")
     a = p.parse_args()
 
     if a.self_test:
@@ -1174,6 +1289,8 @@ def main():
     register_step2_modules_in_ultralytics()
     assert ultralytics.__version__ == "8.4.174", f"Expected ultralytics==8.4.174, got {ultralytics.__version__}"
     assert torch.cuda.is_available(), "CUDA GPU required"
+    hw = collect_hardware_provenance()
+    validate_gpu_name_guard(hw["gpu_name"], a.require_gpu_substr)
 
     spec = get_step2_spec(a.arm)
     Step2OBBLoss, Step2E2ELoss = _build_step2_loss_classes()
@@ -1280,14 +1397,14 @@ def main():
     def on_ep_end(trainer):
         ep = trainer.epoch + 1
         completed_epochs["n"] = ep
-        nb = max(diag_state["batches"], 1)
+        nb = diag_state["batches"]
         rb = max(diag_state["router_batches"], 1)
         n_pos = diag_state["o2o_pos"]
         cs = diag_state["clip_steps"]
         rec = {
             "epoch": ep,
-            "mean_o2o_pos": round(n_pos / nb, 3),
-            "frac_p2_o2o_pos": round(diag_state["o2o_p2_pos"] / max(n_pos, 1), 4),
+            "mean_o2o_pos": round(n_pos / nb, 3) if nb > 0 else None,
+            "frac_p2_o2o_pos": round(diag_state["o2o_p2_pos"] / max(n_pos, 1), 4) if nb > 0 else None,
             "router_gt_recall_train": round(diag_state["router_rec_sum"] / rb, 4) if diag_state["router_batches"] else None,
             "mean_split_loss": round(diag_state.get("split_loss_sum", 0.0) / rb, 5) if diag_state["router_batches"] else None,
             "mean_clip_sh": round(diag_state["clip_sh_sum"] / cs, 4) if cs > 0 else None,
@@ -1307,6 +1424,7 @@ def main():
         modules_sha256=mod_hash,
         assigner_arm="A2_pinned_16",
         recipe=recipe,
+        hardware=hw,
         test_access=False,
     )
     protocol_hash = hashlib.sha256(json.dumps(meta, indent=2, sort_keys=True, default=str).encode("utf-8")).hexdigest()
@@ -1353,17 +1471,28 @@ def main():
         code_sha256=code_hash,
         modules_sha256=mod_hash,
         protocol_sha256=protocol_hash,
+        hardware=hw,
         train_seconds=round(train_sec, 1),
         eval_timings=None,
         eval_val=None,
+        latency_ms=None,
     )
     (out_dir / "completion.json").write_text(json.dumps(comp, indent=2), encoding="utf-8")
 
     eval_res, eval_timings = eval_val_step2(
         last_pt, Path(a.val_images), Path(a.val_labels), out_dir, eval_imgsz=spec["imgsz"]
     )
+    lat_res = None
+    if a.bench_latency:
+        import aitodr_data as ad
+
+        xv = ad.xview_stems()
+        lat_res = benchmark_latency_step2(
+            last_pt, Path(a.val_images), eval_imgsz=spec["imgsz"], exclude_stems=(xv["trainval"] | xv["test"])
+        )
     comp["eval_timings"] = eval_timings
     comp["eval_val"] = eval_res
+    comp["latency_ms"] = lat_res
     comp["eval_complete"] = True
     comp["complete"] = bool(comp["train_complete"] and comp["eval_complete"])
     (out_dir / "completion.json").write_text(json.dumps(comp, indent=2), encoding="utf-8")

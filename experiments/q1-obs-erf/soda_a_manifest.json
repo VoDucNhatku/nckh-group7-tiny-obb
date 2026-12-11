@@ -1,0 +1,41 @@
+{
+  "schema": "soda-a-stage/v1",
+  "repo": "satellite-image-deep-learning/SODA-A",
+  "files": {
+    "Annotations.zip": {
+      "size_bytes": 55329958,
+      "sha256": "30e95d0897234c9a4950fad8e8aa5f8b197b107616f3c9c310cf43e99a32445c",
+      "n_members": 2513,
+      "sample_members": [
+        "test/00002.json",
+        "test/00006.json",
+        "test/00010.json",
+        "test/00022.json",
+        "test/00025.json",
+        "val/02504.json",
+        "val/02505.json",
+        "val/02511.json",
+        "val/02512.json",
+        "val/02513.json"
+      ]
+    },
+    "Images.zip": {
+      "size_bytes": 10977132735,
+      "sha256": "29b8aecd40bee4755d222a553649551c107f606cc638aa480461d0c7a1033e3d",
+      "n_members": 2513,
+      "sample_members": [
+        "00001.jpg",
+        "00002.jpg",
+        "00003.jpg",
+        "00004.jpg",
+        "00005.jpg",
+        "02509.jpg",
+        "02510.jpg",
+        "02511.jpg",
+        "02512.jpg",
+        "02513.jpg"
+      ]
+    }
+  },
+  "complete": true
+}
