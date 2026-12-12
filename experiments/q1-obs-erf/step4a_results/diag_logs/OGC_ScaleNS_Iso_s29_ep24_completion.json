@@ -1,0 +1,78 @@
+{
+  "arm": "OGC_ScaleNS_Iso",
+  "spec": {
+    "arch": "ogc_o2o",
+    "imgsz": 800,
+    "batch": 16,
+    "top_k": 0,
+    "lambda_split": 0.0,
+    "near_neg_weight": 0.5,
+    "near_soft_mode": "scale_clamp",
+    "iso_trunk": true,
+    "n_anchors": 13125,
+    "recipe_overrides": {}
+  },
+  "seed": 29,
+  "epochs": 24,
+  "train_complete": true,
+  "eval_complete": true,
+  "complete": true,
+  "backbone_0_10_init_sha256": "327306c5b895d5f77084d9adff077e7eabf9057f98e1a4009037465695ab069f",
+  "n_params": 2650584,
+  "gflops_e2e": 8.8191,
+  "checkpoint_sha256": "64e9a2c3ed183133c2c8d32c012c2a42b29e9619c4710791d4c5c035ec8bcfbe",
+  "code_sha256": "c7777f9ac682fcdb7b561f3fbe864e429cd179a922fbe2a214ef3dd584f76983",
+  "modules_sha256": "40f1017c1fcbedcab87fba2c7ba913f6852c8df76cb0f4d4691d79a4ddbb6161",
+  "protocol_sha256": "944f92d55312f52c5148489d7df50c63ce306a0566d8928cd8ba600aab27d939",
+  "hardware": {
+    "gpu_name": "Tesla T4",
+    "gpu_vram_gb": 15.64,
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "cudnn_version": 92900,
+    "ultralytics_version": "8.4.174"
+  },
+  "train_seconds": 6850.6,
+  "eval_timings": {
+    "e2e_sec": 52.44,
+    "nms_sec": 46.91
+  },
+  "eval_val": {
+    "e2e": {
+      "AP": 0.14117073315365491,
+      "AP50": 0.41164959294927767,
+      "AP75": 0.06373548540566143,
+      "AP_vt": 0.0565431879086585,
+      "AP_t": 0.1385183222117653,
+      "AP_s": 0.20134163696685065,
+      "AP_m": 0.3271623397133027
+    },
+    "nms": {
+      "AP": 0.14221559381891513,
+      "AP50": 0.4044739381874578,
+      "AP75": 0.06645263760720072,
+      "AP_vt": 0.0487143627442824,
+      "AP_t": 0.13849634810076755,
+      "AP_s": 0.1978616707018124,
+      "AP_m": 0.3558172991691107
+    }
+  },
+  "latency_ms": {
+    "e2e": {
+      "mean_ms": 23.702,
+      "p50_ms": 23.094,
+      "p95_ms": 26.269,
+      "fps": 42.19,
+      "n_warmup": 15,
+      "n_timed": 60
+    },
+    "nms": {
+      "mean_ms": 15.375,
+      "p50_ms": 14.048,
+      "p95_ms": 22.479,
+      "fps": 65.04,
+      "n_warmup": 15,
+      "n_timed": 60
+    }
+  }
+}

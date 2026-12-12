@@ -1,0 +1,341 @@
+{
+  "protocol": "Step 4A T4-Locked Paired Multi-Seed Confirmation (C0_Iso, C0_ScaleNS_Iso, OGC_ScaleNS_Iso @ seeds 29/42/71, 24ep, val ONLY)",
+  "require_gpu_substr": "T4",
+  "active_seed": 29,
+  "planned_seeds": [
+    29,
+    42,
+    71
+  ],
+  "arms": [
+    "C0_Iso",
+    "C0_ScaleNS_Iso",
+    "OGC_ScaleNS_Iso"
+  ],
+  "code_sha256": "c7777f9ac682fcdb7b561f3fbe864e429cd179a922fbe2a214ef3dd584f76983",
+  "modules_sha256": "40f1017c1fcbedcab87fba2c7ba913f6852c8df76cb0f4d4691d79a4ddbb6161",
+  "runs": {
+    "C0_Iso_s29_ep24": {
+      "arm": "C0_Iso",
+      "spec": {
+        "arch": "c0",
+        "imgsz": 800,
+        "batch": 16,
+        "top_k": 0,
+        "lambda_split": 0.0,
+        "near_neg_weight": 1.0,
+        "near_soft_mode": "fixed16",
+        "iso_trunk": true,
+        "n_anchors": 13125,
+        "recipe_overrides": {}
+      },
+      "seed": 29,
+      "epochs": 24,
+      "train_complete": true,
+      "eval_complete": true,
+      "complete": true,
+      "backbone_0_10_init_sha256": "327306c5b895d5f77084d9adff077e7eabf9057f98e1a4009037465695ab069f",
+      "n_params": 2650254,
+      "gflops_e2e": 8.79978,
+      "checkpoint_sha256": "7dfb683b342660cd4649650e3dc896e91c74cddd6a13bb548e3e912f432b57b1",
+      "code_sha256": "c7777f9ac682fcdb7b561f3fbe864e429cd179a922fbe2a214ef3dd584f76983",
+      "modules_sha256": "40f1017c1fcbedcab87fba2c7ba913f6852c8df76cb0f4d4691d79a4ddbb6161",
+      "protocol_sha256": "b248ec0725037e4a072883763ce6804de687e5a0aeb765336a07014144c70b01",
+      "hardware": {
+        "gpu_name": "Tesla T4",
+        "gpu_vram_gb": 15.64,
+        "torch_version": "2.14.1+cu130",
+        "cuda_version": "13.0",
+        "cudnn_version": 92900,
+        "ultralytics_version": "8.4.174"
+      },
+      "train_seconds": 6515.8,
+      "eval_timings": {
+        "e2e_sec": 50.62,
+        "nms_sec": 46.28
+      },
+      "eval_val": {
+        "e2e": {
+          "AP": 0.13984221444221515,
+          "AP50": 0.4115135249819019,
+          "AP75": 0.05888243523383433,
+          "AP_vt": 0.057153928800240755,
+          "AP_t": 0.14133060486584578,
+          "AP_s": 0.2002244135107885,
+          "AP_m": 0.3173137101206815
+        },
+        "nms": {
+          "AP": 0.14209023914915378,
+          "AP50": 0.4042195712266305,
+          "AP75": 0.06635233746197446,
+          "AP_vt": 0.0487143627442824,
+          "AP_t": 0.13831203465170444,
+          "AP_s": 0.1978616707018124,
+          "AP_m": 0.3558172991691107
+        }
+      },
+      "latency_ms": {
+        "e2e": {
+          "mean_ms": 17.108,
+          "p50_ms": 16.669,
+          "p95_ms": 22.0,
+          "fps": 58.45,
+          "n_warmup": 15,
+          "n_timed": 60
+        },
+        "nms": {
+          "mean_ms": 19.94,
+          "p50_ms": 19.114,
+          "p95_ms": 29.252,
+          "fps": 50.15,
+          "n_warmup": 15,
+          "n_timed": 60
+        }
+      }
+    },
+    "C0_ScaleNS_Iso_s29_ep24": {
+      "arm": "C0_ScaleNS_Iso",
+      "spec": {
+        "arch": "c0",
+        "imgsz": 800,
+        "batch": 16,
+        "top_k": 0,
+        "lambda_split": 0.0,
+        "near_neg_weight": 0.5,
+        "near_soft_mode": "scale_clamp",
+        "iso_trunk": true,
+        "n_anchors": 13125,
+        "recipe_overrides": {}
+      },
+      "seed": 29,
+      "epochs": 24,
+      "train_complete": true,
+      "eval_complete": true,
+      "complete": true,
+      "backbone_0_10_init_sha256": "327306c5b895d5f77084d9adff077e7eabf9057f98e1a4009037465695ab069f",
+      "n_params": 2650254,
+      "gflops_e2e": 8.79978,
+      "checkpoint_sha256": "5c55f433fcf27ac400f9a36fe539b1b66eee30c299cb90385616a785d0ff321d",
+      "code_sha256": "c7777f9ac682fcdb7b561f3fbe864e429cd179a922fbe2a214ef3dd584f76983",
+      "modules_sha256": "40f1017c1fcbedcab87fba2c7ba913f6852c8df76cb0f4d4691d79a4ddbb6161",
+      "protocol_sha256": "47878d81cabcf547285c5c255aa01abd3dd6efcd641fbc4be788a7cf9d311fa4",
+      "hardware": {
+        "gpu_name": "Tesla T4",
+        "gpu_vram_gb": 15.64,
+        "torch_version": "2.14.1+cu130",
+        "cuda_version": "13.0",
+        "cudnn_version": 92900,
+        "ultralytics_version": "8.4.174"
+      },
+      "train_seconds": 6618.8,
+      "eval_timings": {
+        "e2e_sec": 52.24,
+        "nms_sec": 46.21
+      },
+      "eval_val": {
+        "e2e": {
+          "AP": 0.139624961741063,
+          "AP50": 0.405054379277109,
+          "AP75": 0.05741167668721484,
+          "AP_vt": 0.05756516763746842,
+          "AP_t": 0.13895110405426378,
+          "AP_s": 0.19904984934275766,
+          "AP_m": 0.3257832905629703
+        },
+        "nms": {
+          "AP": 0.14221559381891513,
+          "AP50": 0.4044739381874578,
+          "AP75": 0.06645263760720072,
+          "AP_vt": 0.0487143627442824,
+          "AP_t": 0.13849634810076755,
+          "AP_s": 0.1978616707018124,
+          "AP_m": 0.3558172991691107
+        }
+      },
+      "latency_ms": {
+        "e2e": {
+          "mean_ms": 16.143,
+          "p50_ms": 15.021,
+          "p95_ms": 23.36,
+          "fps": 61.95,
+          "n_warmup": 15,
+          "n_timed": 60
+        },
+        "nms": {
+          "mean_ms": 15.366,
+          "p50_ms": 13.967,
+          "p95_ms": 22.449,
+          "fps": 65.08,
+          "n_warmup": 15,
+          "n_timed": 60
+        }
+      }
+    },
+    "OGC_ScaleNS_Iso_s29_ep24": {
+      "arm": "OGC_ScaleNS_Iso",
+      "spec": {
+        "arch": "ogc_o2o",
+        "imgsz": 800,
+        "batch": 16,
+        "top_k": 0,
+        "lambda_split": 0.0,
+        "near_neg_weight": 0.5,
+        "near_soft_mode": "scale_clamp",
+        "iso_trunk": true,
+        "n_anchors": 13125,
+        "recipe_overrides": {}
+      },
+      "seed": 29,
+      "epochs": 24,
+      "train_complete": true,
+      "eval_complete": true,
+      "complete": true,
+      "backbone_0_10_init_sha256": "327306c5b895d5f77084d9adff077e7eabf9057f98e1a4009037465695ab069f",
+      "n_params": 2650584,
+      "gflops_e2e": 8.8191,
+      "checkpoint_sha256": "64e9a2c3ed183133c2c8d32c012c2a42b29e9619c4710791d4c5c035ec8bcfbe",
+      "code_sha256": "c7777f9ac682fcdb7b561f3fbe864e429cd179a922fbe2a214ef3dd584f76983",
+      "modules_sha256": "40f1017c1fcbedcab87fba2c7ba913f6852c8df76cb0f4d4691d79a4ddbb6161",
+      "protocol_sha256": "944f92d55312f52c5148489d7df50c63ce306a0566d8928cd8ba600aab27d939",
+      "hardware": {
+        "gpu_name": "Tesla T4",
+        "gpu_vram_gb": 15.64,
+        "torch_version": "2.14.1+cu130",
+        "cuda_version": "13.0",
+        "cudnn_version": 92900,
+        "ultralytics_version": "8.4.174"
+      },
+      "train_seconds": 6850.6,
+      "eval_timings": {
+        "e2e_sec": 52.44,
+        "nms_sec": 46.91
+      },
+      "eval_val": {
+        "e2e": {
+          "AP": 0.14117073315365491,
+          "AP50": 0.41164959294927767,
+          "AP75": 0.06373548540566143,
+          "AP_vt": 0.0565431879086585,
+          "AP_t": 0.1385183222117653,
+          "AP_s": 0.20134163696685065,
+          "AP_m": 0.3271623397133027
+        },
+        "nms": {
+          "AP": 0.14221559381891513,
+          "AP50": 0.4044739381874578,
+          "AP75": 0.06645263760720072,
+          "AP_vt": 0.0487143627442824,
+          "AP_t": 0.13849634810076755,
+          "AP_s": 0.1978616707018124,
+          "AP_m": 0.3558172991691107
+        }
+      },
+      "latency_ms": {
+        "e2e": {
+          "mean_ms": 23.702,
+          "p50_ms": 23.094,
+          "p95_ms": 26.269,
+          "fps": 42.19,
+          "n_warmup": 15,
+          "n_timed": 60
+        },
+        "nms": {
+          "mean_ms": 15.375,
+          "p50_ms": 14.048,
+          "p95_ms": 22.479,
+          "fps": 65.04,
+          "n_warmup": 15,
+          "n_timed": 60
+        }
+      }
+    }
+  },
+  "seed_audits": {
+    "29": {
+      "arms_present": [
+        "C0_Iso",
+        "C0_ScaleNS_Iso",
+        "OGC_ScaleNS_Iso"
+      ],
+      "complete_3of3": true,
+      "gpu_names": [
+        "Tesla T4"
+      ],
+      "max_nms_ap_diff": 0.00012535466976135168,
+      "max_nms_ap_vt_diff": 0.0,
+      "trunk_iso_bit_exact": false,
+      "paired_deltas_pp": {
+        "ogc_vs_c0_iso": {
+          "AP": 0.1329,
+          "AP50": 0.0136,
+          "AP75": 0.4853,
+          "AP_vt": -0.0611,
+          "AP_t": -0.2812,
+          "AP_s": 0.1117,
+          "AP_m": 0.9849
+        },
+        "ogc_vs_c0_scalens": {
+          "AP": 0.1546,
+          "AP50": 0.6595,
+          "AP75": 0.6324,
+          "AP_vt": -0.1022,
+          "AP_t": -0.0433,
+          "AP_s": 0.2292,
+          "AP_m": 0.1379
+        },
+        "c0_scalens_vs_c0_iso": {
+          "AP": -0.0217,
+          "AP50": -0.6459,
+          "AP75": -0.1471,
+          "AP_vt": 0.0411,
+          "AP_t": -0.238,
+          "AP_s": -0.1175,
+          "AP_m": 0.847
+        }
+      },
+      "e2e_minus_nms_pp": {
+        "C0_Iso": {
+          "AP": -0.2248,
+          "AP_vt": 0.844
+        },
+        "C0_ScaleNS_Iso": {
+          "AP": -0.2591,
+          "AP_vt": 0.8851
+        },
+        "OGC_ScaleNS_Iso": {
+          "AP": -0.1045,
+          "AP_vt": 0.7829
+        }
+      },
+      "latency_e2e_ms": {
+        "C0_Iso": {
+          "mean_ms": 17.108,
+          "p50_ms": 16.669,
+          "p95_ms": 22.0,
+          "fps": 58.45,
+          "n_warmup": 15,
+          "n_timed": 60
+        },
+        "C0_ScaleNS_Iso": {
+          "mean_ms": 16.143,
+          "p50_ms": 15.021,
+          "p95_ms": 23.36,
+          "fps": 61.95,
+          "n_warmup": 15,
+          "n_timed": 60
+        },
+        "OGC_ScaleNS_Iso": {
+          "mean_ms": 23.702,
+          "p50_ms": 23.094,
+          "p95_ms": 26.269,
+          "fps": 42.19,
+          "n_warmup": 15,
+          "n_timed": 60
+        }
+      },
+      "g5_gate_pass": false
+    }
+  },
+  "cross_seed_summary": {},
+  "total_elapsed_sec": 13697.7
+}

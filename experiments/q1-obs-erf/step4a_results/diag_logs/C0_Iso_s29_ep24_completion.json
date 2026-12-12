@@ -1,0 +1,78 @@
+{
+  "arm": "C0_Iso",
+  "spec": {
+    "arch": "c0",
+    "imgsz": 800,
+    "batch": 16,
+    "top_k": 0,
+    "lambda_split": 0.0,
+    "near_neg_weight": 1.0,
+    "near_soft_mode": "fixed16",
+    "iso_trunk": true,
+    "n_anchors": 13125,
+    "recipe_overrides": {}
+  },
+  "seed": 29,
+  "epochs": 24,
+  "train_complete": true,
+  "eval_complete": true,
+  "complete": true,
+  "backbone_0_10_init_sha256": "327306c5b895d5f77084d9adff077e7eabf9057f98e1a4009037465695ab069f",
+  "n_params": 2650254,
+  "gflops_e2e": 8.79978,
+  "checkpoint_sha256": "7dfb683b342660cd4649650e3dc896e91c74cddd6a13bb548e3e912f432b57b1",
+  "code_sha256": "c7777f9ac682fcdb7b561f3fbe864e429cd179a922fbe2a214ef3dd584f76983",
+  "modules_sha256": "40f1017c1fcbedcab87fba2c7ba913f6852c8df76cb0f4d4691d79a4ddbb6161",
+  "protocol_sha256": "b248ec0725037e4a072883763ce6804de687e5a0aeb765336a07014144c70b01",
+  "hardware": {
+    "gpu_name": "Tesla T4",
+    "gpu_vram_gb": 15.64,
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "cudnn_version": 92900,
+    "ultralytics_version": "8.4.174"
+  },
+  "train_seconds": 6515.8,
+  "eval_timings": {
+    "e2e_sec": 50.62,
+    "nms_sec": 46.28
+  },
+  "eval_val": {
+    "e2e": {
+      "AP": 0.13984221444221515,
+      "AP50": 0.4115135249819019,
+      "AP75": 0.05888243523383433,
+      "AP_vt": 0.057153928800240755,
+      "AP_t": 0.14133060486584578,
+      "AP_s": 0.2002244135107885,
+      "AP_m": 0.3173137101206815
+    },
+    "nms": {
+      "AP": 0.14209023914915378,
+      "AP50": 0.4042195712266305,
+      "AP75": 0.06635233746197446,
+      "AP_vt": 0.0487143627442824,
+      "AP_t": 0.13831203465170444,
+      "AP_s": 0.1978616707018124,
+      "AP_m": 0.3558172991691107
+    }
+  },
+  "latency_ms": {
+    "e2e": {
+      "mean_ms": 17.108,
+      "p50_ms": 16.669,
+      "p95_ms": 22.0,
+      "fps": 58.45,
+      "n_warmup": 15,
+      "n_timed": 60
+    },
+    "nms": {
+      "mean_ms": 19.94,
+      "p50_ms": 19.114,
+      "p95_ms": 29.252,
+      "fps": 50.15,
+      "n_warmup": 15,
+      "n_timed": 60
+    }
+  }
+}

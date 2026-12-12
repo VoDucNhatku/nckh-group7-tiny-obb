@@ -1,0 +1,36 @@
+{
+  "AP": 0.13984221444221515,
+  "AP50": 0.4115135249819019,
+  "AP75": 0.05888243523383433,
+  "AP_vt": 0.057153928800240755,
+  "AP_t": 0.14133060486584578,
+  "AP_s": 0.2002244135107885,
+  "AP_m": 0.3173137101206815,
+  "AR1500": 0.2772830557641632,
+  "AR_vt": 0.11150169333674938,
+  "AR_t": 0.2894731679849159,
+  "AR_s": 0.32394560275091644,
+  "AR_m": 0.40629321554846265,
+  "_backend": "shapely+P3sparse",
+  "eval_seconds": 18.6,
+  "_conversion": "fast: xywhr tr\u1ef1c ti\u1ebfp + c\u1eaft tr\u01b0\u1edbc top-1500/(\u1ea3nh,l\u1edbp) (test_fastpath.py)",
+  "_evalcache": "evalcache_val_e2e.npz",
+  "_official_sha256": "ed7c445f298e80957fcda188552a6a0b4ec48c7d42a952cf3278bd159a20dc7e",
+  "_patches": [
+    "P1 np.float->float",
+    "P2 box_iou_rotated backend=shapely+P3sparse"
+  ],
+  "head": "e2e",
+  "weights": "/content/q1_step4a_t4_multiseed/C0_Iso_s29_ep24/train/weights/last.pt",
+  "version": "oc",
+  "n_pred": 167397,
+  "n_images_without_pred": 0,
+  "predict_batch": 8,
+  "predict_seconds": 30.2,
+  "eval_cfg": {
+    "max_det": 12000,
+    "conf": 0.001,
+    "imgsz": 800
+  },
+  "n_excluded": 9306
+}
