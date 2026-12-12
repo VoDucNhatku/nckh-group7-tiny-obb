@@ -1,0 +1,36 @@
+{
+  "AP": 0.14219978324666382,
+  "AP50": 0.40437557052311335,
+  "AP75": 0.06645263760720072,
+  "AP_vt": 0.0487143627442824,
+  "AP_t": 0.1384797127751572,
+  "AP_s": 0.1978616707018124,
+  "AP_m": 0.3558172991691107,
+  "AR1500": 0.23444192779841727,
+  "AR_vt": 0.0865431617469622,
+  "AR_t": 0.2412727893664318,
+  "AR_s": 0.2857888446107487,
+  "AR_m": 0.40614963837035595,
+  "_backend": "shapely+P3sparse",
+  "eval_seconds": 14.7,
+  "_conversion": "fast: xywhr tr\u1ef1c ti\u1ebfp + c\u1eaft tr\u01b0\u1edbc top-1500/(\u1ea3nh,l\u1edbp) (test_fastpath.py)",
+  "_evalcache": "parity_OGC_ScaleNS_Iso_nms.npz",
+  "_official_sha256": "ed7c445f298e80957fcda188552a6a0b4ec48c7d42a952cf3278bd159a20dc7e",
+  "_patches": [
+    "P1 np.float->float",
+    "P2 box_iou_rotated backend=shapely+P3sparse"
+  ],
+  "head": "nms",
+  "weights": "/content/drive/MyDrive/NCKH/repo/NCKH/experiments/q1_step4a_t4_multiseed/OGC_ScaleNS_Iso_s29_ep24/last.pt",
+  "version": "oc",
+  "n_pred": 120057,
+  "n_images_without_pred": 0,
+  "predict_batch": 1,
+  "predict_seconds": 29.1,
+  "eval_cfg": {
+    "max_det": 12000,
+    "conf": 0.001,
+    "imgsz": 800
+  },
+  "n_excluded": 9306
+}
