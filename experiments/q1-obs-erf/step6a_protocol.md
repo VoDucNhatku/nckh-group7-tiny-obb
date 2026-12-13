@@ -64,3 +64,25 @@ After candidate starvation for very-tiny objects (`sqrt(area) < 8 px`, `vt`) is 
      - **same** dominant full-image `(oracle_center - oracle_size)` R75 contrast exceeds `+10 pp` AND has 95% scene CI `> 0` across BOTH cohorts, OR
      - `F2` two-cycle stride-8 grid-phase passes cross-seed non-falsification.
   Otherwise verdict is strictly **`HOLD_DIAGNOSTIC`**.
+
+---
+
+## 5. Pre-Execution Protocol Amendment A1 (2026-12-13, Pre-Run)
+
+Pre-registered BEFORE running `Step-6A` on Colab or viewing any `Step-6A` results (following independent code review of `b9701df` against Ultralytics `8.4.174` `nms.py` & `head.py`):
+
+1. **Ultralytics `8.4.174` `TorchNMS.fast_nms` Exact Parity (`M-6A.1`):**
+   - `TorchNMS.fast_nms` does NOT accept a `labels=` keyword argument (`nms.py:190-197`) and separates classes in rotated OBB NMS via `c = cls * max_wh` (`max_wh = 7680`, `nms.py:146-150`), using strict `iou > iou_threshold` (`nms.py:228`) and strict `conf > conf_thres` (`nms.py:74, 118, 124`).
+   - Both `fast_nms_probiou_keep`, `greedy_nms_probiou_global_order`, `_pool_to_preds_ablation`, and the `run_nms_parity_and_bootstrap` parity probe now match this exact class-offset & strict `>` boundary behavior.
+2. **Dual-Head `OBB26.fuse()` Flat-Dict & `o2o` Multi-Class Top-k Decode (`M-6A.1`, `M-6A.2`):**
+   - In Ultralytics `8.4.174`, `Detect.forward_head(x, **self.one2many)` returns a **flat dict** (`{"boxes", "scores", "feats", "angle"}`) when `end2end=False` + `fuse()` prunes `one2one_cv2`, whereas `end2end=True` + `fuse()` returns nested `{"one2one": {...}, "one2many": {}}` (`head.py:173-198`).
+   - `_resolve_raw_branch_dicts` handles all 3 layouts cleanly and asserts non-empty coverage of the requested branch.
+   - `_o2o_pool_to_topk_preds` matches `Detect.get_topk_index` (`head.py:278-288`, multi-class top-`k` flattening over top-`k` anchors with `k = min(max_det, anchors)`), and `run_c11x_mech_audit` extracts Conv+BN fused `one2one` (`fuse_branch="o2o"`) so Stage 1 `raw_cov` shares identical weights with `YOLO.predict(nms=False)` while sample-checking fused `one2many` flat-dict output against `YOLO.predict(nms=True)`.
+3. **Separation of `scientific_verdict` from `compute_feasibility` (`F3`):**
+   - A dataset exceeding one single `5.5h` T4 session (`fits_single_5_5h_session_single_arm == False`) MUST NOT be conflated with falsifying the scientific hypothesis.
+   - `STEP6A_SUMMARY.json` now reports `scientific_verdict` (`SCIENTIFIC_GO_STEP6B` / `SCIENTIFIC_HOLD_DIAGNOSTIC` / `INCOMPLETE_OR_INTEGRITY_HOLD`), `compute_feasibility` (`SINGLE_SESSION_T4` vs `MULTI_SESSION_CHECKPOINT_RESUME_OR_SUBSET_REQUIRED`), and `operational_verdict` (`GO_STEP6B_SODA_SINGLE_SESSION_T4` / `GO_STEP6B_NEEDS_MULTI_SESSION_OR_SUBSET_PLAN` / `HOLD_DIAGNOSTIC`) separately.
+4. **Three-State `F2` Evaluation (`NON_FALSIFIED` / `FALSIFIED` / `NOT_EVALUABLE`):**
+   - `F2` evaluates all 6 required runs (`{"A0", "A2"} x {1, 4, 5}`) x 2 axes (`x`, `y`). Missing shift runs or `NOT_EVALUABLE` axes report `status = "NOT_EVALUABLE"` (`falsified = None`) instead of falsely reporting `F2` as `FALSIFIED`.
+5. **Zero-CU CPU Drive Preflight & Real-Data/Real-Checkpoint Integration Smoke (`--preflight-drive`, `--integration-smoke`):**
+   - Added `notebooks/q1_step6a_preflight_cpu.ipynb` (`ALLOW_GPU = False`) + `--preflight-drive` to verify `c11x-explore-val` cache (`fates/*.parquet`, `rq2_trainval/rq2_per_gt.csv.gz`, `decision.json`), all 10 `C11x` checkpoints, both Step-5 checkpoints, `SODA-A` archives, and `scripts/c11` BEFORE consuming any GPU CU.
+   - Added mandatory `--integration-smoke` (`STEP6A_REQUIRE_ULTRALYTICS=1` in Colab) exercising real `AI-TOD-R woX val` images and real Drive checkpoints across FP32/FP16, unfused, fused `o2m` flat-dict, fused `o2o`, `TorchNMS.fast_nms`, nested stages, oracle rematching (`vt/t/s/m`), and integer shifts `(0, 3, 8)` before launching the full 10-checkpoint T4 audit.

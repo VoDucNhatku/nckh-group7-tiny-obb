@@ -1097,8 +1097,9 @@ def fast_nms_probiou_keep(
     iou_thr: float = 0.7,
     max_det: int = 12000,
     max_nms: int = 30000,
+    max_wh: float = 7680.0,
 ) -> np.ndarray:
-    """Fast-NMS matching Ultralytics `TorchNMS.fast_nms` (`batch_probiou` triu >= iou_thr; global top-`max_nms`)."""
+    """Fast-NMS matching Ultralytics `TorchNMS.fast_nms` (`batch_probiou` triu > iou_thr, `max_wh` class offset, `max_nms` cap)."""
     if len(scores) == 0:
         return np.zeros((0,), dtype=np.int64)
     try:
@@ -1106,29 +1107,33 @@ def fast_nms_probiou_keep(
     except ImportError:
         from stage2_s17_diag import _probiou_pair_fallback as batch_probiou
 
-    order = np.argsort(-scores, kind="mergesort")[:max_nms]
+    scores_t = torch.as_tensor(scores, dtype=torch.float32)
+    order_t = torch.argsort(scores_t, descending=True)[:max_nms]
+    order = order_t.cpu().numpy()
     bx_t = torch.as_tensor(boxes_xywhr[order], dtype=torch.float32)
-    cls_t = torch.as_tensor(classes[order], dtype=torch.float32)
+    cls_t = torch.as_tensor(classes[order], dtype=torch.int64)
 
-    kept_local: List[int] = []
-    for cid in torch.unique(cls_t).tolist():
+    kept_positions: List[int] = []
+    for cid in torch.unique(cls_t, sorted=True).tolist():
         idx_c = torch.nonzero(cls_t == cid, as_tuple=False).squeeze(1)
         if len(idx_c) == 0:
             continue
-        bc = bx_t[idx_c]
-        if len(bc) == 1:
-            kept_local.append(int(order[int(idx_c[0].item())]))
+        if len(idx_c) == 1:
+            kept_positions.append(int(idx_c[0].item()))
             continue
-        iou = batch_probiou(bc, bc)
+        bc = bx_t[idx_c]
+        cid_off = float(cid) * float(max_wh)
+        bc_off = torch.cat((bc[:, :2] + cid_off, bc[:, 2:5]), dim=-1)
+        iou = batch_probiou(bc_off, bc_off)
         iou.triu_(diagonal=1)
-        keep_mask = iou.amax(dim=0) < float(iou_thr)
+        keep_mask = (iou > float(iou_thr)).sum(0) <= 0
         for loc_k in torch.nonzero(keep_mask, as_tuple=False).squeeze(1).tolist():
-            kept_local.append(int(order[int(idx_c[loc_k].item())]))
+            kept_positions.append(int(idx_c[loc_k].item()))
 
-    kept_arr = np.asarray(kept_local, dtype=np.int64)
-    if len(kept_arr) > 0:
-        kept_arr = kept_arr[np.argsort(-scores[kept_arr], kind="mergesort")][:max_det]
-    return kept_arr
+    if not kept_positions:
+        return np.zeros((0,), dtype=np.int64)
+    kept_positions.sort()
+    return order[np.asarray(kept_positions[:max_det], dtype=np.int64)]
 
 
 def greedy_nms_probiou_global_order(
@@ -1139,7 +1144,7 @@ def greedy_nms_probiou_global_order(
     max_det: int = 12000,
     max_nms: int = 30000,
 ) -> np.ndarray:
-    """Greedy class-aware NMS using global descending score order & `max_nms` cap (isolating ONLY NMS vs Fast-NMS)."""
+    """Greedy class-aware NMS using global descending score order & `max_nms` cap (strict `> iou_thr`, isolating ONLY NMS vs Fast-NMS)."""
     if len(scores) == 0:
         return np.zeros((0,), dtype=np.int64)
     try:
@@ -1147,7 +1152,8 @@ def greedy_nms_probiou_global_order(
     except ImportError:
         from stage2_s17_diag import _probiou_pair_fallback as batch_probiou
 
-    order = np.argsort(-scores, kind="mergesort")[:max_nms]
+    scores_t = torch.as_tensor(scores, dtype=torch.float32)
+    order = torch.argsort(scores_t, descending=True)[:max_nms].cpu().numpy()
     bx_ord = torch.as_tensor(boxes_xywhr[order], dtype=torch.float32)
     c_ord = classes[order]
     suppressed = np.zeros((len(order),), dtype=bool)
@@ -1161,7 +1167,7 @@ def greedy_nms_probiou_global_order(
         rem = np.flatnonzero((~suppressed[i + 1 :]) & (c_ord[i + 1 :] == c_ord[i])) + (i + 1)
         if len(rem) > 0:
             ious = batch_probiou(bx_ord[i : i + 1], bx_ord[rem]).squeeze(0).numpy()
-            suppressed[rem[ious >= float(iou_thr)]] = True
+            suppressed[rem[ious > float(iou_thr)]] = True
     return np.asarray(kept, dtype=np.int64)
 
 
@@ -1190,6 +1196,62 @@ def _letterbox_bgr(img_bgr: np.ndarray, new_shape: Tuple[int, int] = (800, 800))
         return out, float(gain), (float(dw), float(dh))
 
 
+def _resolve_raw_branch_dicts(
+    raw: Any,
+    end2end: bool,
+    fuse_branch: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Resolve raw `OBB26` forward output into `(raw_o2o, raw_o2m)` across unfused dual dict, fused `o2o`, and flat fused `o2m`."""
+    if not isinstance(raw, dict):
+        return None, None
+    raw_o2o = raw["one2one"] if isinstance(raw.get("one2one"), dict) and ("boxes" in raw["one2one"]) else None
+    raw_o2m = raw["one2many"] if isinstance(raw.get("one2many"), dict) and ("boxes" in raw["one2many"]) else None
+    if raw_o2o is None and raw_o2m is None and ("boxes" in raw):
+        target_is_o2o = (fuse_branch == "o2o") or (fuse_branch is None and bool(end2end))
+        if target_is_o2o:
+            raw_o2o = raw
+        else:
+            raw_o2m = raw
+    return raw_o2o, raw_o2m
+
+
+def _o2o_pool_to_topk_preds(
+    boxes_xywhr: np.ndarray,
+    scores_mat: np.ndarray,
+    conf_thr: float = 0.05,
+    max_det: int = 12000,
+) -> tuple:
+    """Replicate Ultralytics `Detect.get_topk_index` + `postprocess` + strict `> conf_thr` filter on raw `o2o` pools."""
+    bx_t = torch.as_tensor(boxes_xywhr, dtype=torch.float32)
+    sc_t = torch.as_tensor(scores_mat, dtype=torch.float32)
+    if sc_t.numel() == 0:
+        return (
+            np.zeros((0, 8), dtype=np.float32),
+            np.zeros((0,), dtype=np.int64),
+            np.zeros((0,), dtype=np.float32),
+            np.zeros((0, 5), dtype=np.float32),
+        )
+    anchors, nc = int(sc_t.shape[0]), int(sc_t.shape[1])
+    k = min(int(max_det), anchors)
+    ori_index = torch.topk(sc_t.max(dim=-1).values, k, dim=-1).indices
+    scores_g = sc_t[ori_index]
+    scores_flat, idx_flat = torch.topk(scores_g.flatten(), k, dim=-1)
+    labels_t = (idx_flat % nc).to(dtype=torch.int64)
+    anc_idx = ori_index[idx_flat // nc]
+    keep = scores_flat > float(conf_thr)
+    if int(keep.sum().item()) == 0:
+        return (
+            np.zeros((0, 8), dtype=np.float32),
+            np.zeros((0,), dtype=np.int64),
+            np.zeros((0,), dtype=np.float32),
+            np.zeros((0, 5), dtype=np.float32),
+        )
+    bx_k = bx_t[anc_idx[keep]].cpu().numpy().astype(np.float32)
+    cl_k = labels_t[keep].cpu().numpy().astype(np.int64)
+    sc_k = scores_flat[keep].cpu().numpy().astype(np.float32)
+    return (xywhr_to_poly8_np(bx_k).astype(np.float32), cl_k, sc_k, bx_k)
+
+
 def _extract_letterbox_raw_pools(
     weights: Path,
     paths: Sequence[str],
@@ -1200,7 +1262,7 @@ def _extract_letterbox_raw_pools(
     do_fuse: bool = False,
     fuse_branch: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Decode raw `one2one` & `one2many` pools with exact LetterBox(800), inverse scaling, optional `fuse()` and `FP16`."""
+    """Decode raw `one2one` & `one2many` pools with exact LetterBox(800), inverse scaling, optional `fuse()` (nested or flat) and `FP16`."""
     from ultralytics import YOLO
 
     t0 = time.monotonic()
@@ -1237,16 +1299,15 @@ def _extract_letterbox_raw_pools(
                 x = torch.from_numpy(np.stack(imgs_rgb)).permute(0, 3, 1, 2).to(device=device, dtype=dtype_t) / 255.0
                 out = net(x)
                 raw = out[1] if isinstance(out, tuple) else out
-                has_o2o = isinstance(raw, dict) and isinstance(raw.get("one2one"), dict) and ("boxes" in raw["one2one"])
-                has_o2m = isinstance(raw, dict) and isinstance(raw.get("one2many"), dict) and ("boxes" in raw["one2many"])
-                if has_o2o:
-                    y_o2o = orig_infer(dict(raw["one2one"])).permute(0, 2, 1)
+                raw_o2o, raw_o2m = _resolve_raw_branch_dicts(raw, bool(getattr(head, "end2end", False)), fuse_branch=fuse_branch)
+                if raw_o2o is not None:
+                    y_o2o = orig_infer(dict(raw_o2o)).permute(0, 2, 1)
                     b1 = torch.cat([y_o2o[:, :, :4], y_o2o[:, :, 4 + nc : 5 + nc]], dim=-1).float().cpu().numpy().astype(np.float32)
                     s1 = y_o2o[:, :, 4 : 4 + nc].float().cpu().numpy().astype(np.float32)
                 else:
                     b1, s1 = None, None
-                if has_o2m:
-                    y_o2m = orig_infer(dict(raw["one2many"])).permute(0, 2, 1)
+                if raw_o2m is not None:
+                    y_o2m = orig_infer(dict(raw_o2m)).permute(0, 2, 1)
                     b2 = torch.cat([y_o2m[:, :, :4], y_o2m[:, :, 4 + nc : 5 + nc]], dim=-1).float().cpu().numpy().astype(np.float32)
                     s2 = y_o2m[:, :, 4 : 4 + nc].float().cpu().numpy().astype(np.float32)
                 else:
@@ -1273,6 +1334,15 @@ def _extract_letterbox_raw_pools(
     del yolo, net
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+    if len(stems) > 0:
+        if fuse_branch == "o2m" and len(o2m_b_map) != len(stems):
+            raise RuntimeError(f"Expected fused o2m raw pools for {len(stems)} stems, got {len(o2m_b_map)} (o2o={len(o2o_b_map)})")
+        if fuse_branch == "o2o" and len(o2o_b_map) != len(stems):
+            raise RuntimeError(f"Expected fused o2o raw pools for {len(stems)} stems, got {len(o2o_b_map)} (o2m={len(o2m_b_map)})")
+        if not do_fuse and len(o2m_b_map) != len(stems):
+            raise RuntimeError(f"Expected unfused o2m raw pools for {len(stems)} stems, got {len(o2m_b_map)}")
+
     return {
         "o2o_boxes": o2o_b_map,
         "o2o_scores": o2o_s_map,
@@ -1378,7 +1448,16 @@ def _compare_preds_per_image(
     }
 
 
-def _collect_official_predict_memory(weights: Path, paths: Sequence[str], stems: Sequence[str], nms: Optional[bool], conf: float, max_det: int = 12000, chunk: int = 32) -> Dict[str, tuple]:
+def _collect_official_predict_memory(
+    weights: Path,
+    paths: Sequence[str],
+    stems: Sequence[str],
+    nms: Optional[bool],
+    conf: float,
+    max_det: int = 12000,
+    chunk: int = 32,
+    device: Any = 0,
+) -> Dict[str, tuple]:
     """Run official `YOLO.predict` in memory returning `{stem: (poly8, cls_id, conf, canonical_xywhr)}`."""
     from ultralytics import YOLO
 
@@ -1387,7 +1466,7 @@ def _collect_official_predict_memory(weights: Path, paths: Sequence[str], stems:
     for i0 in range(0, len(paths), chunk):
         src = list(paths[i0 : i0 + chunk])
         st_chunk = list(stems[i0 : i0 + chunk])
-        results = yolo.predict(src, imgsz=800, conf=conf, max_det=max_det, nms=nms, batch=chunk, device=0, stream=False, verbose=False)
+        results = yolo.predict(src, imgsz=800, conf=conf, max_det=max_det, nms=nms, batch=chunk, device=device, stream=False, verbose=False)
         for st, res in zip(st_chunk, results):
             ob = res.obb
             if ob is None or len(ob) == 0:
@@ -1477,10 +1556,10 @@ def _pool_to_preds_ablation(
         if single_label:
             c_best = np.argmax(sc_mat, axis=1).astype(np.int64)
             s_best = sc_mat[np.arange(len(sc_mat)), c_best]
-            keep_c = np.flatnonzero(s_best >= float(conf_thr))
+            keep_c = np.flatnonzero(s_best > float(conf_thr))
             a_idx, c_idx, sc = keep_c, c_best[keep_c], s_best[keep_c]
         else:
-            a_idx, c_idx = np.nonzero(sc_mat >= float(conf_thr))
+            a_idx, c_idx = np.nonzero(sc_mat > float(conf_thr))
             sc = sc_mat[a_idx, c_idx]
 
         bx = bx_all[a_idx]
@@ -1571,15 +1650,16 @@ def run_nms_parity_and_bootstrap(args) -> Dict[str, Any]:
                 sc_c = pools_fp32_unfused["o2m_scores"][st_c]
                 cb_t = np.argmax(sc_c, axis=1).astype(np.int64)
                 sb_t = sc_c[np.arange(len(sc_c)), cb_t]
-                kc = np.flatnonzero(sb_t >= 0.001)
+                kc = np.flatnonzero(sb_t > 0.001)
                 if len(kc) > 1:
                     ours_k = fast_nms_probiou_keep(bx_c[kc], sb_t[kc], cb_t[kc], iou_thr=0.7, max_det=12000)
-                    ord_k = np.argsort(-sb_t[kc], kind="mergesort")[:30000]
+                    ord_k = torch.argsort(torch.as_tensor(sb_t[kc], dtype=torch.float32), descending=True)[:30000].cpu().numpy()
                     bxt = torch.as_tensor(bx_c[kc][ord_k], dtype=torch.float32)
                     sct = torch.as_tensor(sb_t[kc][ord_k], dtype=torch.float32)
                     clt = torch.as_tensor(cb_t[kc][ord_k], dtype=torch.float32)
-                    keep_tn = TorchNMS.fast_nms(bxt, sct, iou_threshold=0.7, iou_func=batch_probiou, labels=clt)[:12000].cpu().numpy()
-                    if set(kc[ours_k].tolist()) != set(kc[ord_k[keep_tn]].tolist()):
+                    bxt_off = torch.cat((bxt[:, :2] + clt[:, None] * 7680.0, bxt[:, 2:5]), dim=-1)
+                    keep_tn = TorchNMS.fast_nms(bxt_off, sct, iou_threshold=0.7, iou_func=batch_probiou)[:12000].cpu().numpy()
+                    if not np.array_equal(kc[ours_k], kc[ord_k[keep_tn]]):
                         torch_fast_parity_mismatches += 1
             if torch_fast_parity_mismatches != 0:
                 raise RuntimeError(f"{arm} fast_nms_probiou_keep diverged from TorchNMS.fast_nms on {torch_fast_parity_mismatches} stems!")
@@ -1856,7 +1936,7 @@ def run_c11x_mech_audit(args) -> Dict[str, Any]:
                     "preprocess": "LetterBox_autoFalse_800",
                     "oracle_mode": "full_image_1to1_180deg",
                     "oracle_bins": ["vt", "t", "s", "m"],
-                    "raw_fuse": False,
+                    "raw_fuse": True,
                 }
 
                 pq_path = cache_dir / f"{tag}_pergt.parquet"
@@ -1897,38 +1977,30 @@ def run_c11x_mech_audit(args) -> Dict[str, Any]:
                 if off_diff >= 1e-4:
                     raise RuntimeError(f"{tag} in-memory e2e cache diff vs official={off_diff} (>= 1e-4)!")
 
-                # 2. LetterBox raw pool extraction (unfused keeping BOTH o2o & o2m intact!) & enforced dual-head cross-check
-                pools = _extract_letterbox_raw_pools(ckpt, paths, stems, device="cuda:0", batch=8, use_half=False, do_fuse=False)
+                # 2. LetterBox raw pool extraction (fused `o2o` matching AutoBackend weights!) & dual-head cross-check
+                pools = _extract_letterbox_raw_pools(ckpt, paths, stems, device="cuda:0", batch=8, use_half=False, do_fuse=True, fuse_branch="o2o")
                 sample_stems = stems[:50]
-                # Build direct unfiltered top-k dict from raw o2o at conf>=0.05 (`single_label`) for coord/score/order audit
-                o2o_raw_cmp = {}
-                for st_s in sample_stems:
-                    bx_r = pools["o2o_boxes"][st_s]
-                    sc_r = pools["o2o_scores"][st_s]
-                    cb_r = np.argmax(sc_r, axis=1).astype(np.int64)
-                    sb_r = sc_r[np.arange(len(sc_r)), cb_r]
-                    kc_r = np.flatnonzero(sb_r >= 0.05)
-                    if len(kc_r):
-                        ord_r = kc_r[np.argsort(-sb_r[kc_r], kind="mergesort")][:12000]
-                        bxs = bx_r[ord_r]
-                        o2o_raw_cmp[st_s] = (xywhr_to_poly8_np(bxs), cb_r[ord_r], sb_r[ord_r], bxs)
-                    else:
-                        o2o_raw_cmp[st_s] = (np.zeros((0, 8), np.float32), np.zeros((0,), np.int64), np.zeros((0,), np.float32), np.zeros((0, 5), np.float32))
+                o2o_raw_cmp = {
+                    st_s: _o2o_pool_to_topk_preds(pools["o2o_boxes"][st_s], pools["o2o_scores"][st_s], conf_thr=0.05, max_det=12000)
+                    for st_s in sample_stems
+                }
                 e2e_mem_05 = {}
                 for st_s in sample_stems:
                     p8_m, c_m, s_m, b_m = preds_mem[st_s]
-                    mk = s_m >= 0.05
+                    mk = s_m > 0.05
                     e2e_mem_05[st_s] = (p8_m[mk], c_m[mk], s_m[mk], b_m[mk])
                 o2o_cross = _compare_preds_per_image(e2e_mem_05, o2o_raw_cmp, sample_stems, iou_backend=iou_backend, score_floor=0.05)
 
-                # Also sample-check one2many head against YOLO.predict(nms=True, conf=0.05) on first 50 stems
+                # Cross-check fused `one2many` flat-dict branch against YOLO.predict(nms=True, conf=0.05) on first 50 stems
                 sample_paths = paths[:50]
                 preds_nms_50 = _collect_official_predict_memory(ckpt, sample_paths, sample_stems, nms=True, conf=0.05, max_det=12000, chunk=25)
+                pools_o2m_50 = _extract_letterbox_raw_pools(ckpt, sample_paths, sample_stems, device="cuda:0", batch=8, use_half=False, do_fuse=True, fuse_branch="o2m")
                 o2m_fast_50 = _pool_to_preds_ablation(
-                    {s: pools["o2m_boxes"][s] for s in sample_stems},
-                    {s: pools["o2m_scores"][s] for s in sample_stems},
+                    pools_o2m_50["o2m_boxes"],
+                    pools_o2m_50["o2m_scores"],
                     sample_stems, single_label=True, nms_algo="fast", conf_thr=0.05, max_det=12000,
                 )
+                del pools_o2m_50
                 o2m_cross = _compare_preds_per_image(preds_nms_50, o2m_fast_50, sample_stems, iou_backend=iou_backend, score_floor=0.05)
                 if not o2o_cross["per_image_parity_ok"] or not o2m_cross["per_image_parity_ok"]:
                     raise RuntimeError(f"{tag} dual-head raw cross-check FAILED: o2o={o2o_cross}, o2m={o2m_cross}")
@@ -2562,7 +2634,7 @@ def run_shift_phase_audit(args) -> Dict[str, Any]:
 
 
 def evaluate_step6a_gates(out_dir: Path) -> Dict[str, Any]:
-    """Evaluate locked `F1`, `F2`, `F3` gates strictly; fail closed to `HOLD_DIAGNOSTIC` on ANY missing/inconsistent input."""
+    """Evaluate locked `F1`, `F2`, `F3` gates strictly; separate scientific verdict from compute feasibility and 3-state `F2`."""
     req_files = {
         "step6_smoke": out_dir / "STEP6_SMOKE_CACHE.json",
         "soda_manifest": out_dir / "SODA_A_CONVERSION_MANIFEST_AUDIT.json",
@@ -2580,11 +2652,18 @@ def evaluate_step6a_gates(out_dir: Path) -> Dict[str, Any]:
             loaded[k] = json.loads(fp.read_text(encoding="utf-8"))
 
     if missing:
-        res = {"verdict": "HOLD_DIAGNOSTIC", "reason": "missing_required_reports", "missing": missing}
+        res = {
+            "scientific_verdict": "INCOMPLETE_OR_INTEGRITY_HOLD",
+            "compute_feasibility": {"status": "NOT_EVALUABLE"},
+            "operational_verdict": "HOLD_DIAGNOSTIC",
+            "verdict": "HOLD_DIAGNOSTIC",
+            "reason": "missing_required_reports",
+            "missing": missing,
+        }
         write_json_strict(out_dir / "STEP6A_SUMMARY.json", res)
         return res
 
-    # 1. M-6A.1 Prerequisites (including step6_smoke --cache --manifest, ALL 4 parity gates, GT reconcile & SODA T4 fit!)
+    # 1. M-6A.1 Prerequisites: separate scientific/data integrity from SODA T4 5.5h compute feasibility
     nms_p = loaded["nms_parity"]
     nms_ok = bool(
         nms_p.get("in_memory_official_parity_lt_1e4") is True
@@ -2595,11 +2674,12 @@ def evaluate_step6a_gates(out_dir: Path) -> Dict[str, Any]:
     gt_r = loaded["gt_reconcile"]
     gt_ok = bool(int(gt_r.get("geometry_kept_min_side_2px", 0)) > 0 and gt_r.get("unexplained_diff_count", 1) == 0)
     soda_proj = loaded["soda_manifest"].get("t4_projection") or {}
-    soda_ok = bool(
+    soda_integrity_ok = bool(
         int(soda_proj.get("train_tiles", 0)) > 0
         and loaded["soda_manifest"].get("test_members_in_zip", 1) == 0
-        and soda_proj.get("fits_single_5_5h_session_single_arm") is True
     )
+    soda_fits_5_5h = bool(soda_proj.get("fits_single_5_5h_session_single_arm") is True)
+    soda_ok = bool(soda_integrity_ok and soda_fits_5_5h)
 
     sm = loaded["step6_smoke"]
     pv = sm.get("paired_val")
@@ -2651,7 +2731,8 @@ def evaluate_step6a_gates(out_dir: Path) -> Dict[str, Any]:
                 and abs(float(sm_r75) - float(au_r75)) <= 0.25
             )
 
-    m6a1_ok = bool(nms_ok and gt_ok and soda_ok and smoke_cache_ok and smoke_manifest_ok and smoke_match_13)
+    m6a1_scientific_ok = bool(nms_ok and gt_ok and soda_integrity_ok and smoke_cache_ok and smoke_manifest_ok and smoke_match_13)
+    m6a1_ok = bool(m6a1_scientific_ok and soda_fits_5_5h)
 
     # 2. F1: Confounder-stratified DiD evaluation (strictly NOT_EVALUABLE unless >= 50% common support & >=95% finite draws)
     f1_by_group = {}
@@ -2681,36 +2762,67 @@ def evaluate_step6a_gates(out_dir: Path) -> Dict[str, Any]:
     f1_all_eval = all(f1_by_group[g].get("status") == "EVALUABLE" for g in ("seeds_1_to_3", "seeds_4_to_5"))
     f1_falsified = bool(f1_all_eval and all(f1_by_group[g].get("falsified") is True for g in ("seeds_1_to_3", "seeds_4_to_5")))
 
-    # 3. F2: Two-cycle stride-8 grid phase MUST replicate on SAME `(arm, axis)` in BOTH seed 1 AND BOTH seeds {4, 5}!
+    # 3. F2: Two-cycle stride-8 grid phase (3-state: NON_FALSIFIED vs FALSIFIED vs NOT_EVALUABLE when shift runs/axes missing!)
+    req_shift_seeds = (1, 4, 5)
+    req_shift_arms = ("A0", "A2")
     sh_runs = loaded["shift_audit"].get("runs") or {}
     f2_hits = []
-    f2_pass_by_arm_axis: Dict[Tuple[str, str], Dict[int, bool]] = defaultdict(dict)
-    for rname, rdata in sh_runs.items():
-        arm_r = str(rdata.get("arm", rname.split("_")[0]))
-        seed_r = int(rdata.get("seed", int(rname.split("_s")[-1]))) if ("seed" in rdata or "_s" in rname) else -1
-        for ax in ("x", "y"):
-            axd = (rdata.get("axes") or {}).get(ax) or {}
-            v75 = axd.get("vt_R75") or {}
-            m75 = axd.get("m_R75_control") or {}
-            if v75.get("status") != "EVALUABLE" or m75.get("status") != "EVALUABLE":
-                f2_hits.append({"run": rname, "arm": arm_r, "seed": seed_r, "axis": ax, "status": "NOT_EVALUABLE", "passed": False})
-                f2_pass_by_arm_axis[(arm_r, ax)][seed_r] = False
-                continue
-            r_ratio = float(v75.get("min_cycle_over_drift_ratio", 0.0))
-            ci_pos = bool(v75.get("ci_excludes_zero_pos", False))
-            cc = float(v75.get("cross_cycle_corr", 0.0))
-            vt_norm = float(v75.get("norm_min_cycle_range", 0.0))
-            m_norm = float(m75.get("norm_min_cycle_range", 0.0))
-            passed = bool(r_ratio >= 1.5 and ci_pos and cc >= 0.50 and vt_norm > m_norm)
-            f2_hits.append({"run": rname, "arm": arm_r, "seed": seed_r, "axis": ax, "status": "EVALUABLE", "ratio": r_ratio, "cross_corr": cc, "ci_pos": ci_pos, "vt_norm": vt_norm, "m_norm": m_norm, "passed": passed})
-            f2_pass_by_arm_axis[(arm_r, ax)][seed_r] = passed
+    f2_pass_by_arm_axis: Dict[Tuple[str, str], Dict[int, Optional[bool]]] = defaultdict(dict)
+    missing_shift_runs: List[str] = []
+    not_evaluable_axes: List[str] = []
 
-    f2_replicated_pairs = [
-        f"{a}_{ax}"
-        for (a, ax), smap in sorted(f2_pass_by_arm_axis.items())
-        if smap.get(1) is True and smap.get(4) is True and smap.get(5) is True
-    ]
-    f2_falsified = len(f2_replicated_pairs) == 0
+    for arm_r in req_shift_arms:
+        for seed_r in req_shift_seeds:
+            rname = f"{arm_r}_s{seed_r}"
+            rdata = sh_runs.get(rname)
+            if not isinstance(rdata, dict):
+                missing_shift_runs.append(rname)
+                for ax in ("x", "y"):
+                    f2_hits.append({"run": rname, "arm": arm_r, "seed": seed_r, "axis": ax, "status": "MISSING", "passed": None})
+                    f2_pass_by_arm_axis[(arm_r, ax)][seed_r] = None
+                continue
+            for ax in ("x", "y"):
+                axd = (rdata.get("axes") or {}).get(ax) or {}
+                v75 = axd.get("vt_R75") or {}
+                m75 = axd.get("m_R75_control") or {}
+                if v75.get("status") != "EVALUABLE" or m75.get("status") != "EVALUABLE":
+                    not_evaluable_axes.append(f"{rname}_{ax}")
+                    f2_hits.append({"run": rname, "arm": arm_r, "seed": seed_r, "axis": ax, "status": "NOT_EVALUABLE", "passed": None})
+                    f2_pass_by_arm_axis[(arm_r, ax)][seed_r] = None
+                    continue
+                r_ratio = float(v75.get("min_cycle_over_drift_ratio", 0.0))
+                ci_pos = bool(v75.get("ci_excludes_zero_pos", False))
+                cc = float(v75.get("cross_cycle_corr", 0.0))
+                vt_norm = float(v75.get("norm_min_cycle_range", 0.0))
+                m_norm = float(m75.get("norm_min_cycle_range", 0.0))
+                passed = bool(r_ratio >= 1.5 and ci_pos and cc >= 0.50 and vt_norm > m_norm)
+                f2_hits.append({"run": rname, "arm": arm_r, "seed": seed_r, "axis": ax, "status": "EVALUABLE", "ratio": r_ratio, "cross_corr": cc, "ci_pos": ci_pos, "vt_norm": vt_norm, "m_norm": m_norm, "passed": passed})
+                f2_pass_by_arm_axis[(arm_r, ax)][seed_r] = passed
+
+    f2_replicated_pairs: List[str] = []
+    f2_pair_statuses: Dict[str, str] = {}
+    for arm_r in req_shift_arms:
+        for ax in ("x", "y"):
+            pkey = f"{arm_r}_{ax}"
+            smap = f2_pass_by_arm_axis[(arm_r, ax)]
+            vals = [smap.get(sd) for sd in req_shift_seeds]
+            if all(v is True for v in vals):
+                f2_replicated_pairs.append(pkey)
+                f2_pair_statuses[pkey] = "NON_FALSIFIED"
+            elif any(v is False for v in vals):
+                f2_pair_statuses[pkey] = "FALSIFIED"
+            else:
+                f2_pair_statuses[pkey] = "NOT_EVALUABLE"
+
+    if len(f2_replicated_pairs) > 0:
+        f2_status = "NON_FALSIFIED"
+        f2_falsified: Optional[bool] = False
+    elif len(missing_shift_runs) == 0 and len(not_evaluable_axes) == 0:
+        f2_status = "FALSIFIED"
+        f2_falsified = True
+    else:
+        f2_status = "NOT_EVALUABLE"
+        f2_falsified = None
 
     # 4. F3: SAME pre-registered mechanistic contrast replicates independently with CI exclusion across BOTH cohorts!
     gap_rep = False
@@ -2732,33 +2844,295 @@ def evaluate_step6a_gates(out_dir: Path) -> Dict[str, Any]:
             if None not in (d13, d45, ci13[0], ci45[0]):
                 oracle_center_dom = bool(d13 > 10.0 and d45 > 10.0 and ci13[0] > 0.0 and ci45[0] > 0.0)
 
-    f3_go = bool(m6a1_ok and both_cohorts and (gap_rep or oracle_center_dom or (not f2_falsified)))
+    sci_mech_rep = bool(both_cohorts and (gap_rep or oracle_center_dom or (f2_status == "NON_FALSIFIED")))
+    if not (m6a1_scientific_ok and both_cohorts):
+        scientific_verdict = "INCOMPLETE_OR_INTEGRITY_HOLD"
+    elif sci_mech_rep:
+        scientific_verdict = "SCIENTIFIC_GO_STEP6B"
+    else:
+        scientific_verdict = "SCIENTIFIC_HOLD_DIAGNOSTIC"
+
+    if scientific_verdict == "SCIENTIFIC_GO_STEP6B" and soda_fits_5_5h:
+        operational_verdict = "GO_STEP6B_SODA_SINGLE_SESSION_T4"
+    elif scientific_verdict == "SCIENTIFIC_GO_STEP6B":
+        operational_verdict = "GO_STEP6B_NEEDS_MULTI_SESSION_OR_SUBSET_PLAN"
+    else:
+        operational_verdict = "HOLD_DIAGNOSTIC"
+
+    compute_feasibility = {
+        "soda_train_tiles": int(soda_proj.get("train_tiles", 0)),
+        "soda_single_arm_est_hours": soda_proj.get("projected_one_arm_hours"),
+        "soda_fits_single_5_5h_t4_session": soda_fits_5_5h,
+        "soda_execution_mode": "SINGLE_SESSION_T4" if soda_fits_5_5h else "MULTI_SESSION_CHECKPOINT_RESUME_OR_SUBSET_REQUIRED",
+        "step6b_single_session_t4_ready": bool(scientific_verdict == "SCIENTIFIC_GO_STEP6B" and soda_fits_5_5h),
+    }
 
     summary = {
         "protocol": "Step-6A Falsification & Release Gate Summary",
+        "scientific_verdict": scientific_verdict,
+        "compute_feasibility": compute_feasibility,
+        "operational_verdict": operational_verdict,
+        "verdict": operational_verdict,
+        "m6a1_scientific_integrity_ok": m6a1_scientific_ok,
         "m6a1_prerequisites_ok": m6a1_ok,
         "m6a1_checks": {
             "nms_ok": nms_ok,
             "gt_ok": gt_ok,
+            "soda_integrity_ok": soda_integrity_ok,
+            "soda_fits_5_5h": soda_fits_5_5h,
             "soda_ok": soda_ok,
             "smoke_cache_ok": smoke_cache_ok,
             "smoke_manifest_ok": smoke_manifest_ok,
             "smoke_match_seeds_1_to_3": smoke_match_13,
         },
         "f1_starvation_specificity": {"status": "EVALUABLE" if f1_all_eval else "NOT_EVALUABLE", "falsified": f1_falsified if f1_all_eval else None, "by_seed_group": f1_by_group},
-        "f2_stride8_grid_phase": {"falsified": f2_falsified, "replicated_arm_axes": f2_replicated_pairs, "axes_checked": f2_hits},
+        "f2_stride8_grid_phase": {
+            "status": f2_status,
+            "falsified": f2_falsified,
+            "replicated_arm_axes": f2_replicated_pairs,
+            "missing_runs": missing_shift_runs,
+            "not_evaluable_axes": not_evaluable_axes,
+            "pair_statuses": f2_pair_statuses,
+            "axes_checked": f2_hits,
+        },
         "f3_release_gate": {
             "both_cohorts_present": both_cohorts,
             "gap_025_replicated_both_cohorts_ci_gt0": gap_rep,
             "oracle_center_dom_both_cohorts": oracle_center_dom,
-            "f2_non_falsified": not f2_falsified,
-            "go_step6b_soda": f3_go,
+            "f2_status": f2_status,
+            "f2_non_falsified": (f2_status == "NON_FALSIFIED"),
+            "scientific_go_step6b": (scientific_verdict == "SCIENTIFIC_GO_STEP6B"),
+            "compute_single_session_t4_ready": soda_fits_5_5h,
+            "go_step6b_soda_single_session_t4": (operational_verdict == "GO_STEP6B_SODA_SINGLE_SESSION_T4"),
+            "go_step6b_soda": (scientific_verdict == "SCIENTIFIC_GO_STEP6B"),
         },
-        "verdict": "GO_STEP6B_SODA_SCREENING" if f3_go else "HOLD_DIAGNOSTIC",
         "reports": loaded,
     }
     write_json_strict(out_dir / "STEP6A_SUMMARY.json", summary)
     return summary
+
+
+def run_drive_preflight(args) -> Dict[str, Any]:
+    """Check presence and basic readability of ALL required Drive artifacts BEFORE allocating GPU runtime."""
+    drive_root = Path(args.drive_root)
+    drive_exp = Path(args.drive_exp)
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    missing: List[str] = []
+    c11x_val = drive_exp / "c11x-explore-val"
+    fates_files = sorted((c11x_val / "fates").glob("*.parquet")) if (c11x_val / "fates").is_dir() else []
+    rq2_gz = c11x_val / "rq2_trainval" / "rq2_per_gt.csv.gz"
+    c11x_dec = c11x_val / "decision.json"
+    if not c11x_val.is_dir():
+        missing.append(str(c11x_val))
+    if not fates_files:
+        missing.append(str(c11x_val / "fates" / "*.parquet"))
+    if not rq2_gz.is_file() or rq2_gz.stat().st_size == 0:
+        missing.append(str(rq2_gz))
+    if not c11x_dec.is_file():
+        missing.append(str(c11x_dec))
+
+    c11x_ckpts: Dict[str, str] = {}
+    runs_dir = drive_exp / "runs-woX"
+    for arm in ("A0", "A2"):
+        for seed in (1, 2, 3, 4, 5):
+            tag = f"c11_{arm}_s{seed}"
+            ck = runs_dir / tag / "weights" / "last.pt"
+            c11x_ckpts[tag] = str(ck)
+            if not ck.is_file() or ck.stat().st_size == 0:
+                missing.append(str(ck))
+
+    step5_dir = drive_exp / "q1_step5_boxlive_t4"
+    c0_ck = step5_dir / "C0_Iso_s42_ep24" / "train" / "weights" / "last.pt"
+    bx_ck = step5_dir / "BoxLive_O2O_s42_ep24" / "train" / "weights" / "last_standard_obb26.pt"
+    for ck in (c0_ck, bx_ck):
+        if not ck.is_file() or ck.stat().st_size == 0:
+            missing.append(str(ck))
+
+    soda_zip = drive_root / "data" / "soda_a" / "soda_a_yolo800_trainval.zip"
+    soda_aud = drive_root / "data" / "soda_a" / "SODA_A_AUDIT_MANIFEST.json"
+    for p in (soda_zip, soda_aud):
+        if not p.is_file() or p.stat().st_size == 0:
+            missing.append(str(p))
+
+    c11_dir = drive_root / "repo" / "NCKH" / "scripts" / "c11"
+    c11_req = ("aitodr_data.py", "aitodr_evalkit.py", "c11_bootstrap.py", "c11_pipeline.py")
+    for fn in c11_req:
+        fp = c11_dir / fn
+        if not fp.is_file() or fp.stat().st_size == 0:
+            missing.append(str(fp))
+
+    report = {
+        "drive_root": str(drive_root),
+        "drive_exp": str(drive_exp),
+        "all_ok": len(missing) == 0,
+        "c11x_explore_val": {
+            "exists": c11x_val.is_dir(),
+            "fates_parquet_count": len(fates_files),
+            "rq2_per_gt_bytes": rq2_gz.stat().st_size if rq2_gz.is_file() else 0,
+            "decision_json_exists": c11x_dec.is_file(),
+        },
+        "c11x_ckpts_count": len(c11x_ckpts),
+        "step5_ckpts_ok": c0_ck.is_file() and bx_ck.is_file(),
+        "soda_files_ok": soda_zip.is_file() and soda_aud.is_file(),
+        "c11_scripts_ok": all((c11_dir / fn).is_file() for fn in c11_req),
+        "missing": missing,
+    }
+    write_json_strict(out_dir / "DRIVE_PREFLIGHT.json", report)
+    if not report["all_ok"]:
+        raise FileNotFoundError(f"Drive preflight FAILED; missing={missing}")
+    return report
+
+
+def run_integration_smoke(args) -> Dict[str, Any]:
+    """Run real-image + real-checkpoint integration smoke on a small `AI-TOD-R woX val` subset (NO full-val metrics written)."""
+    t0 = time.monotonic()
+    repo = Path(args.repo)
+    sys.path.insert(0, str(repo / "scripts/c11"))
+    sys.path.insert(0, str(repo / "scripts/c11x"))
+    sys.path.insert(0, str(repo / "scripts/rq2"))
+    import aitodr_data as ad
+    import aitodr_evalkit as ek
+    import geometry as geom
+    from ultralytics import YOLO
+    from ultralytics.utils.metrics import batch_probiou
+    from ultralytics.utils.nms import TorchNMS
+
+    val_images = Path(args.val_images)
+    val_labels = Path(args.val_labels)
+    xv = ad.xview_stems()
+    exclude = xv["trainval"] | xv["test"]
+    man_p = Path(args.manifest) if args.manifest else None
+    gt_table, rec_rep = build_canonical_val_gt_and_reconcile(val_images, val_labels, exclude, ek=ek, geom=geom, manifest_path=man_p)
+    if rec_rep["unexplained_diff_count"] > 0:
+        raise RuntimeError(f"Integration smoke GT reconcile failed: {rec_rep['unexplained_sample']}")
+
+    # Select first N stems, prioritizing stems with >= 1 `vt` GT so nested/oracle/shift code paths execute on real tiny objects
+    n_smoke = max(int(getattr(args, "smoke_images", 8)), 1)
+    vt_stems, non_vt_stems = [], []
+    for st in sorted(gt_table.keys()):
+        can = gt_table[st]["can"]
+        bins = [geom.size_bin(float(w), float(h)) for w, h in can[:, 2:4]] if len(can) else []
+        if "vt" in bins:
+            vt_stems.append(st)
+        elif len(bins) > 0:
+            non_vt_stems.append(st)
+    smoke_stems = (vt_stems + non_vt_stems)[:n_smoke]
+    assert len(smoke_stems) > 0, "No non-empty val stems for integration smoke!"
+    smoke_paths = [str(val_images / f"{s}.png") for s in smoke_stems]
+
+    req_dev = str(getattr(args, "device", "cuda:0"))
+    is_cuda = req_dev.startswith("cuda") and torch.cuda.is_available()
+    pool_dev = req_dev if is_cuda else "cpu"
+    pred_dev: Any = 0 if is_cuda else "cpu"
+
+    c0_pt = Path(args.step5_dir) / "C0_Iso_s42_ep24" / "train" / "weights" / "last.pt"
+    a0_pt = Path(args.runs_dir) / "c11_A0_s1" / "weights" / "last.pt"
+    assert c0_pt.is_file() and a0_pt.is_file(), f"Missing smoke checkpoints: {c0_pt}, {a0_pt}"
+
+    # 1. Step-5 checkpoint raw pools across unfused, fused o2m (flat dict), fused o2o + FP16 when on CUDA
+    pool_modes: List[Tuple[str, bool, bool, Optional[str]]] = [
+        ("fp32_unfused", False, False, None),
+        ("fp32_fused_o2m", False, True, "o2m"),
+        ("fp32_fused_o2o", False, True, "o2o"),
+    ]
+    if is_cuda:
+        pool_modes.extend([
+            ("fp16_unfused", True, False, None),
+            ("fp16_fused_o2m", True, True, "o2m"),
+        ])
+
+    pool_checks: Dict[str, Any] = {}
+    ref_o2m = None
+    for mname, uh, df, fb in pool_modes:
+        pr = _extract_letterbox_raw_pools(c0_pt, smoke_paths, smoke_stems, device=pool_dev, batch=min(4, len(smoke_stems)), use_half=uh, do_fuse=df, fuse_branch=fb)
+        target_b = pr["o2o_boxes"] if fb == "o2o" else pr["o2m_boxes"]
+        target_s = pr["o2o_scores"] if fb == "o2o" else pr["o2m_scores"]
+        assert len(target_b) == len(smoke_stems), f"Smoke pool {mname} missing stems!"
+        for st in smoke_stems:
+            assert target_b[st].shape[0] > 0 and np.all(np.isfinite(target_b[st])), f"Invalid boxes in {mname} for {st}"
+            assert target_s[st].shape[0] == target_b[st].shape[0] and np.all(np.isfinite(target_s[st])), f"Invalid scores in {mname} for {st}"
+        if mname == "fp32_unfused":
+            ref_o2m = pr
+        pool_checks[mname] = {"stems": len(smoke_stems), "elapsed_sec": pr["elapsed_sec"], "ok": True}
+
+    # 2. Live TorchNMS.fast_nms parity vs fast_nms_probiou_keep on real C0_Iso raw o2m candidates
+    assert ref_o2m is not None
+    torch_nms_mismatches = 0
+    for st in smoke_stems:
+        bx_c, sc_c = ref_o2m["o2m_boxes"][st], ref_o2m["o2m_scores"][st]
+        cb_t = np.argmax(sc_c, axis=1).astype(np.int64)
+        sb_t = sc_c[np.arange(len(sc_c)), cb_t]
+        kc = np.flatnonzero(sb_t > 0.001)
+        if len(kc) > 1:
+            ours_k = fast_nms_probiou_keep(bx_c[kc], sb_t[kc], cb_t[kc], iou_thr=0.7, max_det=12000)
+            ord_k = torch.argsort(torch.as_tensor(sb_t[kc], dtype=torch.float32), descending=True)[:30000].cpu().numpy()
+            bxt = torch.as_tensor(bx_c[kc][ord_k], dtype=torch.float32)
+            sct = torch.as_tensor(sb_t[kc][ord_k], dtype=torch.float32)
+            clt = torch.as_tensor(cb_t[kc][ord_k], dtype=torch.float32)
+            bxt_off = torch.cat((bxt[:, :2] + clt[:, None] * 7680.0, bxt[:, 2:5]), dim=-1)
+            keep_tn = TorchNMS.fast_nms(bxt_off, sct, iou_threshold=0.7, iou_func=batch_probiou)[:12000].cpu().numpy()
+            if not np.array_equal(kc[ours_k], kc[ord_k[keep_tn]]):
+                torch_nms_mismatches += 1
+    assert torch_nms_mismatches == 0, f"Smoke TorchNMS mismatch count={torch_nms_mismatches}"
+
+    # 3. C11x checkpoint (`c11_A0_s1`): fused o2o vs predict(nms=False) AND fused o2m vs predict(nms=True)
+    iou_be = _make_poly_iou_backend()
+    preds_e2e = _collect_official_predict_memory(a0_pt, smoke_paths, smoke_stems, nms=False, conf=0.05, max_det=12000, chunk=min(4, len(smoke_stems)), device=pred_dev)
+    pools_o2o = _extract_letterbox_raw_pools(a0_pt, smoke_paths, smoke_stems, device=pool_dev, batch=min(4, len(smoke_stems)), use_half=False, do_fuse=True, fuse_branch="o2o")
+    raw_o2o_cmp = {st: _o2o_pool_to_topk_preds(pools_o2o["o2o_boxes"][st], pools_o2o["o2o_scores"][st], conf_thr=0.05, max_det=12000) for st in smoke_stems}
+    o2o_chk = _compare_preds_per_image(preds_e2e, raw_o2o_cmp, smoke_stems, iou_backend=iou_be, score_floor=0.05)
+    assert o2o_chk["per_image_parity_ok"] is True, f"Smoke o2o parity failed: {o2o_chk}"
+
+    preds_nms = _collect_official_predict_memory(a0_pt, smoke_paths, smoke_stems, nms=True, conf=0.05, max_det=12000, chunk=min(4, len(smoke_stems)), device=pred_dev)
+    pools_o2m = _extract_letterbox_raw_pools(a0_pt, smoke_paths, smoke_stems, device=pool_dev, batch=min(4, len(smoke_stems)), use_half=False, do_fuse=True, fuse_branch="o2m")
+    raw_o2m_cmp = _pool_to_preds_ablation(pools_o2m["o2m_boxes"], pools_o2m["o2m_scores"], smoke_stems, single_label=True, nms_algo="fast", conf_thr=0.05, max_det=12000)
+    o2m_chk = _compare_preds_per_image(preds_nms, raw_o2m_cmp, smoke_stems, iou_backend=iou_be, score_floor=0.05)
+    assert o2m_chk["per_image_parity_ok"] is True, f"Smoke o2m parity failed: {o2m_chk}"
+
+    # 4. Nested stages, oracle (`vt/t/s/m`), and 3-shift smoke `(0, 3, 8)`
+    oracle_bins_checked: set = set()
+    for st in smoke_stems:
+        gst = gt_table[st]
+        gp8, gc, gcan = gst["poly8"], gst["cls"], gst["can"]
+        gbins = [geom.size_bin(float(w), float(h)) for w, h in gcan[:, 2:4]]
+        raw_p8 = xywhr_to_poly8_np(pools_o2o["o2o_boxes"][st])
+        post_p8, post_c, post_sc, _ = preds_e2e[st]
+        post_can = poly8_to_canonical_xywhr(post_p8) if len(post_p8) else np.zeros((0, 5), dtype=np.float64)
+        st_out = evaluate_image_nested_stages(gp8, gc, raw_p8, post_p8, post_c, post_sc, score_thrs=(0.25, 0.05), iou_backend=iou_be)
+        assert len(st_out[0.25]["matched_050"]) == len(gc)
+        for tb in ("vt", "t", "s", "m"):
+            if tb in gbins:
+                oracle_bins_checked.add(tb)
+                full_image_oracle_rematch(gp8, gc, gcan, gbins, post_p8, post_can, post_c, post_sc, score_thr=0.25, target_bin=tb, iou_backend=iou_be)
+
+    yolo_sh = YOLO(str(a0_pt))
+    imgs_sh = [cv2.imread(p) for p in smoke_paths[:min(4, len(smoke_paths))]]
+    for dx in (0, 3, 8):
+        shifted = [shift_bgr_img_integer(im, dx, 0, pad_val=114) for im in imgs_sh]
+        res_l = yolo_sh.predict(shifted, imgsz=800, conf=0.25, max_det=12000, nms=False, device=pred_dev, verbose=False)
+        assert len(res_l) == len(shifted)
+    del yolo_sh, pools_o2o, pools_o2m, ref_o2m
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    out = {
+        "passed": True,
+        "device": pool_dev,
+        "n_smoke_stems": len(smoke_stems),
+        "val_stems_sha256": rec_rep["val_stems_sha256"],
+        "pool_checks": pool_checks,
+        "torch_nms_mismatches": torch_nms_mismatches,
+        "o2o_crosscheck": o2o_chk,
+        "o2m_crosscheck": o2m_chk,
+        "oracle_bins_exercised": sorted(oracle_bins_checked),
+        "shifts_exercised": [0, 3, 8],
+        "elapsed_sec": round(time.monotonic() - t0, 2),
+    }
+    write_json_strict(Path(args.out) / "INTEGRATION_SMOKE.json", out)
+    return out
 
 
 def self_test() -> None:
@@ -2830,6 +3204,8 @@ def self_test() -> None:
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--preflight-drive", action="store_true")
+    ap.add_argument("--integration-smoke", action="store_true")
     ap.add_argument("--extract-soda-manifest", action="store_true")
     ap.add_argument("--reconcile-gt", action="store_true")
     ap.add_argument("--nms-parity", action="store_true")
@@ -2837,6 +3213,8 @@ def main():
     ap.add_argument("--shift-audit", action="store_true")
     ap.add_argument("--summarize", action="store_true")
     ap.add_argument("--repo", default="/content/stage_repo")
+    ap.add_argument("--drive-root", default="/content/drive/MyDrive/NCKH")
+    ap.add_argument("--drive-exp", default="/content/drive/MyDrive/NCKH/repo/NCKH/experiments")
     ap.add_argument("--val-images", default="/content/aitodr/yolo_woX/images/val")
     ap.add_argument("--val-labels", default="/content/aitodr/labels_dota_val")
     ap.add_argument("--manifest", default="/content/aitodr/dataset_manifest.json")
@@ -2848,6 +3226,8 @@ def main():
     ap.add_argument("--seeds", default="1,2,3,4,5")
     ap.add_argument("--bootstrap", type=int, default=2000)
     ap.add_argument("--roi-margin", type=int, default=48)
+    ap.add_argument("--smoke-images", type=int, default=8)
+    ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--max-c11x-seconds", type=int, default=12000)
     ap.add_argument("--max-shift-seconds", type=int, default=9000)
     ap.add_argument("--drive-sync-dir", default="")
@@ -2860,6 +3240,17 @@ def main():
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.preflight_drive:
+        pf = run_drive_preflight(args)
+        print("DRIVE_PREFLIGHT_OK:", json.dumps(pf["c11x_explore_val"]), flush=True)
+
+    if args.integration_smoke:
+        if str(args.device).startswith("cuda"):
+            hw = collect_hardware_provenance()
+            validate_gpu_name_guard(hw["gpu_name"], args.require_gpu_substr)
+        smk = run_integration_smoke(args)
+        print("INTEGRATION_SMOKE_OK:", json.dumps({k: smk[k] for k in ("device", "n_smoke_stems", "torch_nms_mismatches", "elapsed_sec")}), flush=True)
 
     if args.extract_soda_manifest:
         man = extract_soda_manifest(Path(args.soda_zip), Path(args.soda_audit_json) if args.soda_audit_json else None)

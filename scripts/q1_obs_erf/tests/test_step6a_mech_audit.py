@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
+import copy
 import json
 import math
+import os
 import sys
 import tempfile
 import unittest
@@ -24,6 +27,8 @@ from step6a_mech_audit import (  # noqa: E402
     SHIFT_VALS,
     _bootstrap_two_cycle_period8,
     _compare_preds_per_image,
+    _o2o_pool_to_topk_preds,
+    _resolve_raw_branch_dicts,
     assert_not_test_path,
     build_canonical_val_gt_and_reconcile,
     compute_confounder_stratified_did,
@@ -37,6 +42,7 @@ from step6a_mech_audit import (  # noqa: E402
     full_image_oracle_rematch,
     poly8_to_canonical_xywhr,
     rotated_iou_matrix,
+    run_drive_preflight,
     shift_bgr_img_integer,
     strict_paired_unit_diff_bootstrap,
 )
@@ -217,9 +223,11 @@ class Step6AMechAuditTests(unittest.TestCase):
             (f_dir / "STEP6A_SHIFT_AUDIT.json").write_text(json.dumps({"runs": {"A0_s1": {"axes": {"x": {"vt_R75": {"status": "EVALUABLE", "min_cycle_over_drift_ratio": 2.0, "ci_excludes_zero_pos": True, "cross_cycle_corr": 0.8, "norm_min_cycle_range": 0.2}, "m_R75_control": {"status": "EVALUABLE", "norm_min_cycle_range": 0.1}}}}}}))
             forged_verdict = evaluate_step6a_gates(f_dir)
             self.assertEqual(forged_verdict["verdict"], "HOLD_DIAGNOSTIC")
+            self.assertEqual(forged_verdict["scientific_verdict"], "INCOMPLETE_OR_INTEGRITY_HOLD")
             self.assertFalse(forged_verdict["f3_release_gate"]["go_step6b_soda"])
-            # Single A0_s1/x hit MUST NOT pass cross-seed F2!
-            self.assertTrue(forged_verdict["f2_stride8_grid_phase"]["falsified"])
+            # Single A0_s1/x hit with missing runs -> F2 MUST be NOT_EVALUABLE (falsified=None), NOT FALSIFIED!
+            self.assertEqual(forged_verdict["f2_stride8_grid_phase"]["status"], "NOT_EVALUABLE")
+            self.assertIsNone(forged_verdict["f2_stride8_grid_phase"]["falsified"])
 
             # Verify F3 rejects SODA over-budget even when all other signals are positive (Defect #4)
             with self.assertRaises(ValueError):
@@ -279,14 +287,22 @@ class Step6AMechAuditTests(unittest.TestCase):
             ):
                 (sb_dir / fname).write_text(json.dumps(go_base[key]))
             v_over = evaluate_step6a_gates(sb_dir)
-            self.assertEqual(v_over["verdict"], "HOLD_DIAGNOSTIC")
+            self.assertEqual(v_over["scientific_verdict"], "SCIENTIFIC_GO_STEP6B")
+            self.assertEqual(v_over["operational_verdict"], "GO_STEP6B_NEEDS_MULTI_SESSION_OR_SUBSET_PLAN")
+            self.assertEqual(v_over["verdict"], "GO_STEP6B_NEEDS_MULTI_SESSION_OR_SUBSET_PLAN")
+            self.assertFalse(v_over["compute_feasibility"]["soda_fits_single_5_5h_t4_session"])
             self.assertFalse(v_over["m6a1_checks"]["soda_ok"])
+            self.assertTrue(v_over["m6a1_checks"]["soda_integrity_ok"])
+            # With shift_audit.runs == {} -> F2 MUST be NOT_EVALUABLE (falsified is None)!
+            self.assertEqual(v_over["f2_stride8_grid_phase"]["status"], "NOT_EVALUABLE")
+            self.assertIsNone(v_over["f2_stride8_grid_phase"]["falsified"])
 
-            # Valid SODA + all 4 parity flags -> GO
+            # Valid SODA + all 4 parity flags -> GO_STEP6B_SODA_SINGLE_SESSION_T4
             go_base["soda_manifest"]["t4_projection"]["fits_single_5_5h_session_single_arm"] = True
             (sb_dir / "SODA_A_CONVERSION_MANIFEST_AUDIT.json").write_text(json.dumps(go_base["soda_manifest"]))
             v_ok = evaluate_step6a_gates(sb_dir)
-            self.assertEqual(v_ok["verdict"], "GO_STEP6B_SODA_SCREENING")
+            self.assertEqual(v_ok["scientific_verdict"], "SCIENTIFIC_GO_STEP6B")
+            self.assertEqual(v_ok["verdict"], "GO_STEP6B_SODA_SINGLE_SESSION_T4")
 
             # TXT roundtrip False or cb_multi_pair False -> MUST HOLD!
             nms_bad = dict(go_base["nms_parity"], txt_roundtrip_parity_lt_1e4=False, cb_multi_pair_parity_lt_1e4=False)
@@ -310,7 +326,45 @@ class Step6AMechAuditTests(unittest.TestCase):
             for gk in ("seeds_1_to_3", "seeds_4_to_5"):
                 c_neg["seed_groups"][gk]["full_image_oracle_rematch"]["vt_025"]["A2"]["oracle_center_minus_size_r75_boot"] = {"delta_pp": 12.5, "scene_ci95_pp": [8.0, 17.0]}
             (sb_dir / "STEP6A_C11X_MECH_AUDIT.json").write_text(json.dumps(c_neg))
-            self.assertEqual(evaluate_step6a_gates(sb_dir)["verdict"], "GO_STEP6B_SODA_SCREENING")
+            self.assertEqual(evaluate_step6a_gates(sb_dir)["verdict"], "GO_STEP6B_SODA_SINGLE_SESSION_T4")
+
+            # F2 3-state verification on complete 6-run failed grid vs A2_x replicated grid
+            def _mk_shift_run(pass_x: bool = False, status: str = "EVALUABLE"):
+                def _ax(p: bool):
+                    if status != "EVALUABLE":
+                        return {"vt_R75": {"status": "NOT_EVALUABLE"}, "m_R75_control": {"status": "NOT_EVALUABLE"}}
+                    return {
+                        "vt_R75": {"status": "EVALUABLE", "min_cycle_over_drift_ratio": 2.0 if p else 0.8, "ci_excludes_zero_pos": p, "cross_cycle_corr": 0.9 if p else 0.1, "norm_min_cycle_range": 0.25 if p else 0.05},
+                        "m_R75_control": {"status": "EVALUABLE", "norm_min_cycle_range": 0.1},
+                    }
+                return {"axes": {"x": _ax(pass_x), "y": _ax(False)}}
+
+            for gk in ("seeds_1_to_3", "seeds_4_to_5"):
+                c_neg["seed_groups"][gk]["full_image_oracle_rematch"]["vt_025"]["A2"]["oracle_center_minus_size_r75_boot"] = {"delta_pp": 2.0, "scene_ci95_pp": [-1.0, 5.0]}
+            (sb_dir / "STEP6A_C11X_MECH_AUDIT.json").write_text(json.dumps(c_neg))
+
+            all_fail_runs = {f"{a}_s{s}": _mk_shift_run(False) for a in ("A0", "A2") for s in (1, 4, 5)}
+            (sb_dir / "STEP6A_SHIFT_AUDIT.json").write_text(json.dumps({"runs": all_fail_runs}))
+            v_f2_fail = evaluate_step6a_gates(sb_dir)
+            self.assertEqual(v_f2_fail["f2_stride8_grid_phase"]["status"], "FALSIFIED")
+            self.assertIs(v_f2_fail["f2_stride8_grid_phase"]["falsified"], True)
+            self.assertEqual(v_f2_fail["scientific_verdict"], "SCIENTIFIC_HOLD_DIAGNOSTIC")
+
+            partial_runs = dict(all_fail_runs)
+            partial_runs.pop("A2_s5")
+            (sb_dir / "STEP6A_SHIFT_AUDIT.json").write_text(json.dumps({"runs": partial_runs}))
+            v_f2_part = evaluate_step6a_gates(sb_dir)
+            self.assertEqual(v_f2_part["f2_stride8_grid_phase"]["status"], "NOT_EVALUABLE")
+            self.assertIsNone(v_f2_part["f2_stride8_grid_phase"]["falsified"])
+
+            rep_runs = {f"{a}_s{s}": _mk_shift_run(pass_x=(a == "A2")) for a in ("A0", "A2") for s in (1, 4, 5)}
+            (sb_dir / "STEP6A_SHIFT_AUDIT.json").write_text(json.dumps({"runs": rep_runs}))
+            v_f2_go = evaluate_step6a_gates(sb_dir)
+            self.assertEqual(v_f2_go["f2_stride8_grid_phase"]["status"], "NON_FALSIFIED")
+            self.assertIs(v_f2_go["f2_stride8_grid_phase"]["falsified"], False)
+            self.assertEqual(v_f2_go["scientific_verdict"], "SCIENTIFIC_GO_STEP6B")
+            (sb_dir / "STEP6A_SHIFT_AUDIT.json").write_text(json.dumps(go_base["shift_audit"]))
+            (sb_dir / "STEP6A_C11X_MECH_AUDIT.json").write_text(json.dumps(go_base["c11x_audit"]))
 
             # Missing registered means MUST HOLD (no means_ok=True default bypass!)
             sm_nomean = json.loads(json.dumps(go_base["step6_smoke"]))
@@ -368,6 +422,161 @@ class Step6AMechAuditTests(unittest.TestCase):
             # Forbidden test path rejected
             with self.assertRaises(RuntimeError):
                 assert_not_test_path(td_p / "images" / "test")
+
+    def test_fast_nms_strict_boundary_and_class_offset(self):
+        from stage2_s17_diag import _probiou_pair_fallback
+
+        boxes = np.array([[100.0, 100.0, 20.0, 10.0, 0.0], [104.0, 100.0, 20.0, 10.0, 0.0]], dtype=np.float32)
+        exact_iou = float(_probiou_pair_fallback(torch.as_tensor(boxes), torch.as_tensor(boxes))[0, 1].item())
+        scores = np.array([0.9, 0.8], dtype=np.float32)
+        cls_same = np.array([0, 0], dtype=np.int64)
+        # Strict `>` boundary: iou == iou_thr MUST KEEP both boxes; slightly below MUST SUPPRESS box 1
+        self.assertEqual(fast_nms_probiou_keep(boxes, scores, cls_same, iou_thr=exact_iou).tolist(), [0, 1])
+        self.assertEqual(fast_nms_probiou_keep(boxes, scores, cls_same, iou_thr=exact_iou - 1e-4).tolist(), [0])
+
+        # Identical coords on different classes MUST both survive via max_wh class offset
+        cls_diff = np.array([0, 1], dtype=np.int64)
+        boxes_dup = np.array([[100.0, 100.0, 20.0, 10.0, 0.0], [100.0, 100.0, 20.0, 10.0, 0.0]], dtype=np.float32)
+        self.assertEqual(fast_nms_probiou_keep(boxes_dup, scores, cls_diff, iou_thr=0.5).tolist(), [0, 1])
+
+    def test_resolve_raw_branch_dicts_and_o2o_topk_multiclass(self):
+        r_unfused = {"one2one": {"boxes": 1}, "one2many": {"boxes": 2}}
+        self.assertEqual(_resolve_raw_branch_dicts(r_unfused, True), ({"boxes": 1}, {"boxes": 2}))
+
+        r_fused_o2o = {"one2one": {"boxes": 1}, "one2many": {}}
+        self.assertEqual(_resolve_raw_branch_dicts(r_fused_o2o, True, fuse_branch="o2o"), ({"boxes": 1}, None))
+
+        r_fused_o2m_flat = {"boxes": 2, "scores": 3}
+        self.assertEqual(_resolve_raw_branch_dicts(r_fused_o2m_flat, False, fuse_branch="o2m"), (None, r_fused_o2m_flat))
+        self.assertEqual(_resolve_raw_branch_dicts(r_fused_o2m_flat, True, fuse_branch="o2o"), (r_fused_o2m_flat, None))
+
+        # Single o2o anchor with 2 high-scoring classes > 0.05 must emit BOTH classes like Detect.get_topk_index (k=min(max_det, anchors))
+        bx2 = np.array([[100.0, 100.0, 10.0, 10.0, 0.0], [200.0, 200.0, 10.0, 10.0, 0.0]], dtype=np.float32)
+        sc2 = np.array([[0.80, 0.70, 0.01], [0.01, 0.02, 0.60]], dtype=np.float32)
+        _, cl2, sv2, _ = _o2o_pool_to_topk_preds(bx2, sc2, conf_thr=0.05, max_det=10)
+        self.assertEqual(cl2.tolist(), [0, 1])
+        self.assertTrue(np.allclose(sv2, [0.80, 0.70], atol=1e-6))
+
+        bx4 = np.vstack([bx2, bx2])
+        sc4 = np.vstack([sc2, np.array([[0.01, 0.01, 0.01], [0.01, 0.01, 0.01]], dtype=np.float32)])
+        _, cl4, sv4, _ = _o2o_pool_to_topk_preds(bx4, sc4, conf_thr=0.05, max_det=10)
+        self.assertEqual(cl4.tolist(), [0, 1, 2])
+        self.assertTrue(np.allclose(sv4, [0.80, 0.70, 0.60], atol=1e-6))
+
+    def test_drive_preflight_checks_c11x_explore_val(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            d_root = td_p / "NCKH"
+            d_exp = d_root / "repo" / "NCKH" / "experiments"
+            out_d = td_p / "out"
+            args_pf = argparse.Namespace(drive_root=str(d_root), drive_exp=str(d_exp), out=str(out_d))
+
+            # Missing c11x-explore-val MUST raise FileNotFoundError and write all_ok=False report
+            with self.assertRaises(FileNotFoundError):
+                run_drive_preflight(args_pf)
+            pf_bad = json.loads((out_d / "DRIVE_PREFLIGHT.json").read_text(encoding="utf-8"))
+            self.assertFalse(pf_bad["all_ok"])
+            self.assertFalse(pf_bad["c11x_explore_val"]["exists"])
+
+            # Populate all required Drive mock artifacts -> must succeed
+            c11x_v = d_exp / "c11x-explore-val"
+            (c11x_v / "fates").mkdir(parents=True)
+            (c11x_v / "fates" / "A0_s1.parquet").write_bytes(b"p")
+            (c11x_v / "rq2_trainval").mkdir(parents=True)
+            (c11x_v / "rq2_trainval" / "rq2_per_gt.csv.gz").write_bytes(b"g")
+            (c11x_v / "decision.json").write_text("{}")
+            for arm in ("A0", "A2"):
+                for sd in (1, 2, 3, 4, 5):
+                    wdir = d_exp / "runs-woX" / f"c11_{arm}_s{sd}" / "weights"
+                    wdir.mkdir(parents=True)
+                    (wdir / "last.pt").write_bytes(b"w")
+            for sub in ("C0_Iso_s42_ep24/train/weights/last.pt", "BoxLive_O2O_s42_ep24/train/weights/last_standard_obb26.pt"):
+                p = d_exp / "q1_step5_boxlive_t4" / sub
+                p.parent.mkdir(parents=True)
+                p.write_bytes(b"w")
+            (d_root / "data" / "soda_a").mkdir(parents=True)
+            (d_root / "data" / "soda_a" / "soda_a_yolo800_trainval.zip").write_bytes(b"z")
+            (d_root / "data" / "soda_a" / "SODA_A_AUDIT_MANIFEST.json").write_text("{}")
+            (d_root / "repo" / "NCKH" / "scripts" / "c11").mkdir(parents=True)
+            for fn in ("aitodr_data.py", "aitodr_evalkit.py", "c11_bootstrap.py", "c11_pipeline.py"):
+                (d_root / "repo" / "NCKH" / "scripts" / "c11" / fn).write_text("# ok")
+
+            pf_ok = run_drive_preflight(args_pf)
+            self.assertTrue(pf_ok["all_ok"])
+            self.assertTrue(pf_ok["c11x_explore_val"]["exists"])
+
+    def test_real_ultralytics_obb26_fused_unfused_and_fast_nms(self):
+        try:
+            from ultralytics.nn.modules.head import OBB26
+            from ultralytics.utils.metrics import batch_probiou
+            from ultralytics.utils.nms import TorchNMS
+        except ImportError:
+            if os.environ.get("STEP6A_REQUIRE_ULTRALYTICS") == "1":
+                self.fail("STEP6A_REQUIRE_ULTRALYTICS=1 but ultralytics could not be imported!")
+            self.skipTest("ultralytics not installed in local environment")
+
+        torch.manual_seed(0)
+        head = OBB26(nc=8, reg_max=1, end2end=True, ch=(16, 32, 64)).eval()
+        head.stride = torch.tensor([8.0, 16.0, 32.0])
+        feats = [torch.randn(1, 16, 10, 10), torch.randn(1, 32, 5, 5), torch.randn(1, 64, 3, 3)]
+
+        # 1. Unfused forward + real OBB26 top-k parity
+        with torch.no_grad():
+            y_un, raw_un = head(feats)
+        r_o2o, r_o2m = _resolve_raw_branch_dicts(raw_un, bool(head.end2end))
+        self.assertIsNotNone(r_o2o)
+        self.assertIsNotNone(r_o2m)
+        with torch.no_grad():
+            dec_o2o = head._inference(dict(r_o2o)).permute(0, 2, 1)
+        b_o2o = torch.cat([dec_o2o[0, :, :4], dec_o2o[0, :, 4 + 8 : 5 + 8]], dim=-1).numpy()
+        s_o2o = dec_o2o[0, :, 4 : 4 + 8].numpy()
+        _, cl_t, sc_t, bx_t = _o2o_pool_to_topk_preds(b_o2o, s_o2o, conf_thr=0.01, max_det=100)
+        ref_post = y_un[0][y_un[0, :, 4] > 0.01][:100]
+        self.assertEqual(len(cl_t), len(ref_post))
+        self.assertTrue(np.allclose(sc_t, ref_post[:, 4].numpy(), atol=1e-5))
+        self.assertEqual(cl_t.tolist(), ref_post[:, 5].long().tolist())
+
+        # 2. Fused o2m -> Ultralytics returns FLAT dict (`one2many` absent, `"boxes"` at root)!
+        hm = copy.deepcopy(head).eval()
+        hm.end2end = False
+        hm.fuse()
+        with torch.no_grad():
+            ym, raw_fm = hm(feats)
+        self.assertNotIn("one2many", raw_fm)
+        self.assertIn("boxes", raw_fm)
+        ro_m, rm_m = _resolve_raw_branch_dicts(raw_fm, bool(hm.end2end), fuse_branch="o2m")
+        self.assertIsNone(ro_m)
+        self.assertIsNotNone(rm_m)
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(hm._inference(dict(rm_m)), ym, atol=1e-5))
+
+        # 3. Fused o2o -> nested with `one2many == {}`
+        ho = copy.deepcopy(head).eval()
+        ho.end2end = True
+        ho.fuse()
+        with torch.no_grad():
+            _, raw_fo = ho(feats)
+        self.assertEqual(raw_fo.get("one2many"), {})
+        ro_o, rm_o = _resolve_raw_branch_dicts(raw_fo, bool(ho.end2end), fuse_branch="o2o")
+        self.assertIsNotNone(ro_o)
+        self.assertIsNone(rm_o)
+        with torch.no_grad():
+            self.assertEqual(ho._inference(dict(ro_o)).shape[1], 4 + 8 + 1)
+
+        # 4. TorchNMS.fast_nms vs fast_nms_probiou_keep exact parity using `max_wh=7680` class offset (NO `labels=` kwarg!)
+        rng = np.random.default_rng(123)
+        bx_r = np.column_stack([rng.uniform(20, 400, 60), rng.uniform(20, 400, 60), rng.uniform(4, 30, 60), rng.uniform(4, 30, 60), rng.uniform(-1.5, 1.5, 60)]).astype(np.float32)
+        bx_r[1] = bx_r[0]
+        sc_r = rng.uniform(0.05, 0.99, 60).astype(np.float32)
+        cl_r = rng.integers(0, 8, 60, dtype=np.int64)
+        cl_r[0], cl_r[1] = 0, 1
+        ours = fast_nms_probiou_keep(bx_r, sc_r, cl_r, iou_thr=0.7, max_det=12000)
+        bxt = torch.as_tensor(bx_r, dtype=torch.float32)
+        sct = torch.as_tensor(sc_r, dtype=torch.float32)
+        clt = torch.as_tensor(cl_r, dtype=torch.float32)
+        bxt_off = torch.cat((bxt[:, :2] + clt[:, None] * 7680.0, bxt[:, 2:5]), dim=-1)
+        theirs = TorchNMS.fast_nms(bxt_off, sct, iou_threshold=0.7, iou_func=batch_probiou)[:12000].cpu().numpy()
+        self.assertEqual(ours.tolist(), theirs.tolist())
 
 
 if __name__ == "__main__":
