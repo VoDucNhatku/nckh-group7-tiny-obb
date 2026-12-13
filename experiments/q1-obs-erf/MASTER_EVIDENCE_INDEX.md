@@ -38,8 +38,8 @@ All outcomes below are recorded in the archived JSON/MD files above (`val woX` u
 6. **`C0_stratified_neg` (`N_near=1.0, N_far=0.1`)**: Rescues `e2e_sec` (`671s -> 68.8s`) relative to `VFL_true`, but loses to `C0` (`-0.095 pp AP`, `-1.463 pp AP50`, `-0.866 pp AP_vt`).
 7. **Standard YOLO augmentation (`C0_std_aug`: mosaic=1.0, scale=0.5, hsv)**: Drops `e2e AP` by `-2.022 pp` (`13.593% -> 11.571%`, `STEP2B_GATE_SUMMARY.json`).
 8. **Higher input resolution (`C0_hires1120`, `imgsz=1120, batch=8`)**: Lifts `AP +0.946 pp` (`14.540%`) at `2.02x` FLOPs, but drops `AP_vt` (`5.729% -> 5.114%`, `-0.615 pp`, `STEP2B_GATE_SUMMARY.json`).
-9. **`P2_feat` (`P2->P3` PixelUnshuffle residual, `Step-2A`)**: Failed pilot (`13.149% AP` / `4.950% AP_vt`, `STEP2A_PILOT_SUMMARY_1.json`); dropped.
-10. **`SRO2O_k768` (Split-routed sparse `P2` `o2o` head, `Step-2A`)**: Failed pilot (`13.719% AP` / `5.579% AP_vt`, non-detached `f_p3` confound; `STEP2A_PILOT_SUMMARY_1.json`); dropped.
+9. **`P2_feat` (`P2->P3` PixelUnshuffle residual, `Step-2A`)**: Failed pilot (`13.800% AP` / `5.096% AP_vt`, `STEP2A_PILOT_SUMMARY_1.json`); dropped.
+10. **`SRO2O_k768` (Split-routed sparse `P2` `o2o` head, `Step-2A`)**: Failed pilot (`13.250% AP` / `4.648% AP_vt`, non-detached `f_p3` confound; `STEP2A_PILOT_SUMMARY_1.json`); dropped.
 11. **`DeFCN_3DMF` adaptation (`Step-3A`)**: Flat `AP` (`13.664%`, `+0.071 pp`) and drops `AP_vt` (`4.087%`, `-1.642 pp`, `STEP3A_OGC_SUMMARY.json`).
 12. **`ScaleNS` (`C0_ScaleNS_Iso` vs `C0_Iso`, `Step-4A`)**: Neutral/negative (`-0.022 pp AP`, `-0.646 pp AP50`, `-0.238 pp AP_t`).
 13. **`SCOGC_ScaleNS_Iso` (`Step-3B`)**: Falsified vs paired `C0_ScaleNS_Iso` (`-0.122 pp AP`, `-0.414 pp AP_vt`); dropped.
