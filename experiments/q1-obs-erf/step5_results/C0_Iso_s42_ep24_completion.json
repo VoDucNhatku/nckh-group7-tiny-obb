@@ -1,0 +1,42 @@
+{
+  "arm": "C0_Iso",
+  "spec": {
+    "route_mode": "detached",
+    "imgsz": 800,
+    "batch": 16,
+    "iso_trunk": true
+  },
+  "seed": 42,
+  "epochs": 24,
+  "diag_epochs_logged": 24,
+  "fpn_probe_keys": [
+    "epoch_0_init",
+    "epoch_12",
+    "epoch_24"
+  ],
+  "train_complete": true,
+  "pre_attach_full_state_sha256": "919da17f2f90ceb215467fe603a4cdc319245ba7f219c7c0ee7406e6877b2d94",
+  "backbone_0_10_init_sha256": "327306c5b895d5f77084d9adff077e7eabf9057f98e1a4009037465695ab069f",
+  "n_params": 2650254,
+  "gflops_e2e": 8.79978,
+  "checkpoint_sha256": "37a1bc47416cb5ac98cf7fc3636f39482f03a349e923fedeff314460ed1eb700",
+  "export_standard": {
+    "exported": false,
+    "std_pt": "/content/q1_step5_boxlive_t4/C0_Iso_s42_ep24/train/weights/last.pt",
+    "std_sha256": "37a1bc47416cb5ac98cf7fc3636f39482f03a349e923fedeff314460ed1eb700",
+    "n_params_after": 2650254,
+    "head_class_after": "OBB26",
+    "parity_exact": true
+  },
+  "hardware": {
+    "gpu_name": "Tesla T4",
+    "gpu_vram_gb": 15.64,
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "cudnn_version": 92900,
+    "ultralytics_version": "8.4.174"
+  },
+  "train_seconds": 7010.8,
+  "diag_jsonl": "/content/q1_step5_boxlive_t4/C0_Iso_s42_ep24/step5_diag.jsonl",
+  "fpn_grad_probes_json": "/content/q1_step5_boxlive_t4/C0_Iso_s42_ep24/fpn_grad_probes.json"
+}
