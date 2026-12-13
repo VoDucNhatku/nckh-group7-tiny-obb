@@ -1,0 +1,270 @@
+{
+  "schema": "soda-a-audit/v1",
+  "poly_backend": "shapely",
+  "archives": {
+    "ann_zip": "/content/drive/MyDrive/NCKH/data/soda_a/Annotations.zip",
+    "img_zip": "/content/drive/MyDrive/NCKH/data/soda_a/Images.zip",
+    "ann_sha256": "30e95d0897234c9a4950fad8e8aa5f8b197b107616f3c9c310cf43e99a32445c",
+    "img_sha256": "29b8aecd40bee4755d222a553649551c107f606cc638aa480461d0c7a1033e3d",
+    "verify_sha256": true,
+    "test_split_locked": true,
+    "test_labels_read": false,
+    "test_extracted": false,
+    "counts": {
+      "train": 1067,
+      "val": 576,
+      "test_locked": 870,
+      "images_total": 2513
+    },
+    "overlap_checks": {
+      "train_val_stem_overlap": 0,
+      "trainval_test_stem_overlap": 0
+    }
+  },
+  "categories": {
+    "raw_by_split": {
+      "train": {
+        "0": "airplane",
+        "1": "helicopter",
+        "2": "small-vehicle",
+        "3": "large-vehicle",
+        "4": "ship",
+        "5": "container",
+        "6": "storage-tank",
+        "7": "swimming-pool",
+        "8": "windmill",
+        "9": "ignore"
+      },
+      "val": {
+        "0": "airplane",
+        "1": "helicopter",
+        "2": "small-vehicle",
+        "3": "large-vehicle",
+        "4": "ship",
+        "5": "container",
+        "6": "storage-tank",
+        "7": "swimming-pool",
+        "8": "windmill",
+        "9": "ignore"
+      }
+    },
+    "nc": 9,
+    "names": [
+      "airplane",
+      "helicopter",
+      "small-vehicle",
+      "large-vehicle",
+      "ship",
+      "container",
+      "storage-tank",
+      "swimming-pool",
+      "windmill"
+    ],
+    "cid_to_idx": {
+      "0": 0,
+      "1": 1,
+      "2": 2,
+      "3": 3,
+      "4": 4,
+      "5": 5,
+      "6": 6,
+      "7": 7,
+      "8": 8
+    }
+  },
+  "annotations": {
+    "train": {
+      "raw_annotations": 346913,
+      "valid_evaluable": 344228,
+      "ignored_category": 2685
+    },
+    "val": {
+      "raw_annotations": 233287,
+      "valid_evaluable": 231439,
+      "ignored_category": 1848
+    }
+  },
+  "poly_vs_minarearect_obb_iou": {
+    "overall": {
+      "count": 575667,
+      "mean": 0.99988,
+      "median": 0.999986,
+      "p05": 0.999883,
+      "p01": 0.999787,
+      "min": 0.581174,
+      "frac_lt_099": 0.001287,
+      "frac_lt_095": 0.000533,
+      "frac_lt_090": 0.000268
+    },
+    "by_aitod_size": {
+      "vt": {
+        "count": 83875,
+        "mean": 0.999848,
+        "median": 0.999956,
+        "p05": 0.999785,
+        "p01": 0.999649,
+        "min": 0.62775,
+        "frac_lt_099": 0.001323,
+        "frac_lt_095": 0.000537,
+        "frac_lt_090": 0.00025
+      },
+      "t": {
+        "count": 289360,
+        "mean": 0.999884,
+        "median": 0.999982,
+        "p05": 0.99989,
+        "p01": 0.999826,
+        "min": 0.637898,
+        "frac_lt_099": 0.001372,
+        "frac_lt_095": 0.000487,
+        "frac_lt_090": 0.000218
+      },
+      "s": {
+        "count": 178714,
+        "mean": 0.99989,
+        "median": 0.999991,
+        "p05": 0.999942,
+        "p01": 0.999904,
+        "min": 0.581174,
+        "frac_lt_099": 0.001046,
+        "frac_lt_095": 0.000543,
+        "frac_lt_090": 0.000347
+      },
+      "m": {
+        "count": 23718,
+        "mean": 0.999869,
+        "median": 0.999996,
+        "p05": 0.999965,
+        "p01": 0.999939,
+        "min": 0.745431,
+        "frac_lt_099": 0.001939,
+        "frac_lt_095": 0.001012,
+        "frac_lt_090": 0.000337
+      }
+    },
+    "by_soda_size": {
+      "eS": {
+        "count": 203445,
+        "mean": 0.999848,
+        "median": 0.999969,
+        "p05": 0.999829,
+        "p01": 0.999715,
+        "min": 0.62775,
+        "frac_lt_099": 0.001558,
+        "frac_lt_095": 0.00058,
+        "frac_lt_090": 0.000295
+      },
+      "rS": {
+        "count": 233860,
+        "mean": 0.999907,
+        "median": 0.999987,
+        "p05": 0.999917,
+        "p01": 0.999872,
+        "min": 0.656612,
+        "frac_lt_099": 0.001108,
+        "frac_lt_095": 0.000398,
+        "frac_lt_090": 0.000171
+      },
+      "gS": {
+        "count": 114644,
+        "mean": 0.999882,
+        "median": 0.999992,
+        "p05": 0.999947,
+        "p01": 0.999908,
+        "min": 0.581174,
+        "frac_lt_099": 0.001038,
+        "frac_lt_095": 0.000628,
+        "frac_lt_090": 0.000401
+      },
+      "Normal": {
+        "count": 23718,
+        "mean": 0.999869,
+        "median": 0.999996,
+        "p05": 0.999965,
+        "p01": 0.999939,
+        "min": 0.745431,
+        "frac_lt_099": 0.001939,
+        "frac_lt_095": 0.001012,
+        "frac_lt_090": 0.000337
+      }
+    }
+  },
+  "image_integrity": {
+    "splits": {
+      "train": {
+        "n_checked": 1067,
+        "dims_top5": [
+          [
+            "4800x2744",
+            352
+          ],
+          [
+            "4755x2785",
+            288
+          ],
+          [
+            "4800x2728",
+            158
+          ],
+          [
+            "4800x2831",
+            34
+          ],
+          [
+            "4800x2845",
+            34
+          ]
+        ]
+      },
+      "val": {
+        "n_checked": 576,
+        "dims_top5": [
+          [
+            "4800x2744",
+            197
+          ],
+          [
+            "4755x2785",
+            164
+          ],
+          [
+            "4800x2728",
+            72
+          ],
+          [
+            "4800x2831",
+            15
+          ],
+          [
+            "4800x2845",
+            13
+          ]
+        ]
+      }
+    },
+    "wh_mismatches_count": 0,
+    "wh_mismatches_sample": [],
+    "train_val_exact_sha256_dups": 0,
+    "train_val_dhash_scan": {
+      "n_query": 576,
+      "n_ref": 1067,
+      "min_hamming": 12,
+      "n_le_max_dist": 0,
+      "matches_sample": []
+    }
+  },
+  "cross_dataset_aitod_woX": {
+    "checked": true,
+    "aitod_zip": "/content/drive/MyDrive/NCKH/data/aitod_wo_xview_trainval_imgs.zip",
+    "n_aitod_imgs": 9379,
+    "exact_sha256_overlap": 0,
+    "dhash_full_scene_scan": {
+      "n_query": 1643,
+      "n_ref": 9379,
+      "min_hamming": 5,
+      "n_le_max_dist": 0,
+      "matches_sample": []
+    }
+  },
+  "elapsed_sec": 1058.41
+}

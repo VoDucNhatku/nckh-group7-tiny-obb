@@ -1,0 +1,164 @@
+{
+  "preflight_pass": true,
+  "hardware": {
+    "gpu_name": "Tesla T4",
+    "gpu_vram_gb": 15.64,
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "cudnn_version": 92900,
+    "ultralytics_version": "8.4.174"
+  },
+  "pre_attach_full_state_sha256": "919da17f2f90ceb215467fe603a4cdc319245ba7f219c7c0ee7406e6877b2d94",
+  "observed_loss_diff": 0.0,
+  "routing_report": {
+    "preflight_pass": true,
+    "fwd_boxlive": {
+      "tower_calls": {
+        "cv2.0": 1,
+        "cv2.1": 1,
+        "cv2.2": 1,
+        "cv3.0": 1,
+        "cv3.1": 1,
+        "cv3.2": 1,
+        "cv4.0": 1,
+        "cv4.1": 1,
+        "cv4.2": 1,
+        "one2one_cv2.0": 1,
+        "one2one_cv2.1": 1,
+        "one2one_cv2.2": 1,
+        "one2one_cv3.0": 1,
+        "one2one_cv3.1": 1,
+        "one2one_cv3.2": 1,
+        "one2one_cv4.0": 1,
+        "one2one_cv4.1": 1,
+        "one2one_cv4.2": 1
+      },
+      "max_bn_diff": 0.0,
+      "max_fwd_diff": 0.0
+    },
+    "fwd_fulllive": {
+      "tower_calls": {
+        "cv2.0": 1,
+        "cv2.1": 1,
+        "cv2.2": 1,
+        "cv3.0": 1,
+        "cv3.1": 1,
+        "cv3.2": 1,
+        "cv4.0": 1,
+        "cv4.1": 1,
+        "cv4.2": 1,
+        "one2one_cv2.0": 1,
+        "one2one_cv2.1": 1,
+        "one2one_cv2.2": 1,
+        "one2one_cv3.0": 1,
+        "one2one_cv3.1": 1,
+        "one2one_cv3.2": 1,
+        "one2one_cv4.0": 1,
+        "one2one_cv4.1": 1,
+        "one2one_cv4.2": 1
+      },
+      "max_bn_diff": 0.0,
+      "max_fwd_diff": 0.0
+    },
+    "criterion_loss_diff": 0.0,
+    "grad_ctrl_o2o_full_shared": 0.0,
+    "grad_boxlive_cls_ang_shared": 0.0,
+    "grad_boxlive_boxes_only_shared": 4.33198689650549,
+    "grad_boxlive_full_shared": 4.331986873247591,
+    "grad_boxlive_full_vs_box_max_diff": 3.557652235031128e-07,
+    "grad_fulllive_cls_ang_shared": 0.9072167766341505,
+    "unwrap_param_count": 2650254,
+    "unwrap_eval_diffs": {
+      "end2end_True": 0.0,
+      "end2end_False": 0.0
+    }
+  },
+  "fpn_probe_init": {
+    "criterion_o2m_weight": 0.8,
+    "criterion_o2o_weight": 0.19999999999999996,
+    "levels": {
+      "P3": {
+        "o2m_norm": 1.084469,
+        "o2o_box_norm": 0.194327,
+        "o2o_full_norm": 0.486976,
+        "ratio_o2o_box_over_o2m": 0.1792,
+        "ratio_o2o_full_over_o2m": 0.449,
+        "cos_o2o_box_vs_o2m": 0.03345141829870135,
+        "cos_o2o_full_vs_o2m": 0.43361378634627407,
+        "cos_o2o_box_vs_o2o_full": 0.3996680748455178
+      },
+      "P4": {
+        "o2m_norm": 0.280598,
+        "o2o_box_norm": 0.01449,
+        "o2o_full_norm": 0.06701,
+        "ratio_o2o_box_over_o2m": 0.0516,
+        "ratio_o2o_full_over_o2m": 0.2388,
+        "cos_o2o_box_vs_o2m": 0.06893527370880004,
+        "cos_o2o_full_vs_o2m": 0.2677203676832013,
+        "cos_o2o_box_vs_o2o_full": 0.22804794247654706
+      },
+      "P5": {
+        "o2m_norm": 0.00335,
+        "o2o_box_norm": 0.0,
+        "o2o_full_norm": 0.001414,
+        "ratio_o2o_box_over_o2m": 0.0,
+        "ratio_o2o_full_over_o2m": 0.4221,
+        "cos_o2o_box_vs_o2m": null,
+        "cos_o2o_full_vs_o2m": 0.20323339958425857,
+        "cos_o2o_box_vs_o2o_full": null
+      }
+    }
+  },
+  "export_meta": {
+    "src_pt": "/tmp/tmp55o4gpl4/boxlive_raw.pt",
+    "dst_pt": "/tmp/tmp55o4gpl4/boxlive_std.pt",
+    "dst_sha256": "f252e74543e6e05d85b3d969b1b3c64cf50c2ccdb6adeb51b5d4e47a354ccf9f",
+    "head_types_before": {
+      "model": null,
+      "ema": "BoxLiveOBB26"
+    },
+    "head_types_after": {
+      "model": null,
+      "ema": "OBB26"
+    },
+    "param_counts": {
+      "model": null,
+      "ema": 2650254
+    }
+  },
+  "live_export_parity": {
+    "parity_exact": true,
+    "modes": {
+      "e2e": {
+        "exact": true,
+        "reason": "ok",
+        "n_a": 3750,
+        "n_b": 3750,
+        "max_xywhr_diff": 0.0,
+        "max_conf_diff": 0.0,
+        "cls_exact": true,
+        "expected_end2end": true
+      },
+      "nms": {
+        "exact": true,
+        "reason": "ok",
+        "n_a": 126,
+        "n_b": 126,
+        "max_xywhr_diff": 0.0,
+        "max_conf_diff": 0.0,
+        "cls_exact": true,
+        "expected_end2end": false
+      }
+    }
+  },
+  "scaler_overflow_skip_verified": true,
+  "train_batches_per_epoch": 526,
+  "batch16_step_ms": {
+    "C0_Iso": 323.11,
+    "BoxLive_O2O": 318.12
+  },
+  "projected_train_sec": 8094.9,
+  "projected_total_sec": 9894.9,
+  "max_session_seconds": 19800,
+  "within_session_fence": true
+}
