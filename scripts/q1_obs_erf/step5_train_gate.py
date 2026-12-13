@@ -1021,12 +1021,21 @@ def smoke_cuda(args) -> Dict[str, Any]:
         # 1. Routing, single-BN, unwrap, and control restoration parity
         crit_up = E2ELoss(m_ctrl, loss_fn=v8OBBLoss)
         crit_obs = _build_observed_e2e_loss_class()(m_ctrl, diag_box=diag_box)
+        orig_ctrl_e2e = bool(m_ctrl.model[-1].end2end)
         routing_report = verify_single_execution_and_routing(
             m_ctrl, m_box, m_full, imgs4,
             o2o_criterion=lambda p: crit_up.one2one(p["one2one"], b4),
         )
         assert routing_report["preflight_pass"] is True
+        assert bool(m_ctrl.model[-1].end2end) is orig_ctrl_e2e, (
+            f"verify_single_execution_and_routing mutated m_ctrl.model[-1].end2end: "
+            f"{orig_ctrl_e2e} -> {m_ctrl.model[-1].end2end}"
+        )
+        # Confirm live OBB26 head supports explicit toggling to True and restoring orig_ctrl_e2e
+        m_ctrl.model[-1].end2end = True
         assert bool(m_ctrl.model[-1].end2end) is True
+        m_ctrl.model[-1].end2end = orig_ctrl_e2e
+        assert bool(m_ctrl.model[-1].end2end) is orig_ctrl_e2e
 
         # 2. Zero-math-change parity between ObservedE2ELoss and upstream E2ELoss
         with torch.no_grad():
@@ -1074,10 +1083,20 @@ def smoke_cuda(args) -> Dict[str, Any]:
         # 4. Export & live prediction parity (e2e + nms + empty/cls check)
         xv = ad.xview_stems()
         exclude = xv["trainval"] | xv["test"]
-        val_imgs = [
+        val_lbl_root = Path(args.val_labels)
+        cands_nonempty = [
             vp for vp in sorted(Path(args.val_images).glob("*.png"))
-            if vp.stem not in exclude and (Path(args.val_labels) / f"{vp.stem}.txt").is_file()
-        ][:2]
+            if vp.stem not in exclude
+            and (val_lbl_root / f"{vp.stem}.txt").is_file()
+            and (val_lbl_root / f"{vp.stem}.txt").stat().st_size > 0
+        ]
+        if len(cands_nonempty) >= 2:
+            val_imgs = cands_nonempty[:2]
+        else:
+            val_imgs = [
+                vp for vp in sorted(Path(args.val_images).glob("*.png"))
+                if vp.stem not in exclude and (val_lbl_root / f"{vp.stem}.txt").is_file()
+            ][:2]
         assert len(val_imgs) == 2
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -1602,9 +1621,15 @@ def self_test():
     # 1. Routing, GradScaler clip/skip/EMA + 2-epoch dynamic diag_box foreground observer check
     torch.manual_seed(0)
     ctrl, boxlive, fulllive = build_matched_mock_trio(seed=3)
-    res_r = verify_single_execution_and_routing(ctrl, boxlive, fulllive, torch.randn(2, 3, 64, 64))
-    assert res_r["preflight_pass"] is True
-    assert bool(ctrl.model[-1].end2end) is True
+    for init_e2e in (False, True):
+        ctrl.model[-1].end2end = init_e2e
+        boxlive.model[-1].end2end = init_e2e
+        fulllive.model[-1].end2end = init_e2e
+        res_r = verify_single_execution_and_routing(ctrl, boxlive, fulllive, torch.randn(2, 3, 64, 64))
+        assert res_r["preflight_pass"] is True
+        assert bool(ctrl.model[-1].end2end) is init_e2e
+        assert bool(boxlive.model[-1].end2end) is init_e2e
+        assert bool(fulllive.model[-1].end2end) is init_e2e
 
     opt = torch.optim.SGD([p for p in boxlive.parameters() if p.requires_grad], lr=1e-2)
     counter = {"taken": 0}
